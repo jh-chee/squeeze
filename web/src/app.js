@@ -1,0 +1,1705 @@
+const LIBRARY_PAGE_SIZE = 36;
+const LIBRARY_PREFERENCES_KEY = "squeeze.libraryPreferences.v1";
+const LIBRARY_CACHE_KEY = "squeeze.libraryCache.v1";
+
+const state = {
+  view: "library",
+  health: null,
+  folder: { path: ".", parent: ".", folders: [] },
+  chosenFolder: ".",
+  recursive: true,
+  videos: [],
+  selected: new Set(),
+  sort: "opportunity",
+  sortDirection: "desc",
+  libraryLayout: "grid",
+  search: "",
+  libraryVisibleCount: LIBRARY_PAGE_SIZE,
+  scanning: false,
+  picking: false,
+  settingRoot: false,
+  rootInput: "",
+  rootDialog: false,
+  folderDialog: false,
+  jobs: [],
+  settings: {
+    crf: 23,
+    videoEncoder: "libx264",
+    preset: "medium",
+    maxHeight: 0,
+    audio: "aac",
+    audioBitrate: 128,
+    container: "mp4",
+    postfix: "_squeezed",
+    mode: "sequential",
+    parallelism: 2,
+  },
+  compare: null,
+};
+
+let comparisonSyncCleanup;
+let libraryLoadObserver;
+let selectedPlaybackRate = 1;
+const HARD_SYNC_DRIFT_SECONDS = 0.05;
+const PLAY_SYNC_DRIFT_SECONDS = 0.03;
+
+const icons = {
+  library: `<svg viewBox="0 0 24 24"><path d="M4 5.5h6l1.5 2H20v11H4z"/><path d="M4 9h16"/></svg>`,
+  encode: `<svg viewBox="0 0 24 24"><path d="m8 8 4-4 4 4M12 4v11"/><path d="M5 14v5h14v-5"/></svg>`,
+  queue: `<svg viewBox="0 0 24 24"><path d="M5 6h14M5 12h10M5 18h7"/><circle cx="18" cy="17" r="3"/></svg>`,
+  review: `<svg viewBox="0 0 24 24"><path d="M3 7h7v10H3zM14 7h7v10h-7z"/><path d="M10 12h4"/></svg>`,
+  folder: `<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg>`,
+  grid: `<svg viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg>`,
+  table: `<svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 10h16M4 15h16M9 5v14"/></svg>`,
+  play: `<svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6z"/></svg>`,
+  check: `<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>`,
+  chevron: `<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>`,
+  spark: `<svg viewBox="0 0 24 24"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg>`,
+};
+
+const app = document.querySelector("#app");
+
+function readLibraryPreferences() {
+  try {
+    return JSON.parse(localStorage.getItem(LIBRARY_PREFERENCES_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
+function saveLibraryPreferences() {
+  if (!state.health?.root) return;
+  try {
+    localStorage.setItem(
+      LIBRARY_PREFERENCES_KEY,
+      JSON.stringify({
+        root: state.health.root,
+        path: state.chosenFolder,
+        recursive: state.recursive,
+        layout: state.libraryLayout,
+        sort: state.sort,
+        sortDirection: state.sortDirection,
+      }),
+    );
+  } catch {
+    // Browsers can disable local storage; the current session still works.
+  }
+}
+
+function restoreLibraryPreferences(health) {
+  const preferences = readLibraryPreferences();
+  if (!preferences) return;
+  if (!health.rootSelected) {
+    state.rootInput = preferences.root || "";
+    return;
+  }
+  if (preferences.root !== health.root) return;
+  state.chosenFolder = preferences.path || ".";
+  state.recursive = preferences.recursive ?? true;
+  state.libraryLayout = preferences.layout === "table" ? "table" : "grid";
+  if (["opportunity", "size", "duration", "resolution", "name"].includes(preferences.sort)) {
+    state.sort = preferences.sort;
+  }
+  state.sortDirection = preferences.sortDirection === "asc" ? "asc" : "desc";
+}
+
+function restoreLibraryCache(health) {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(LIBRARY_CACHE_KEY) || "null");
+    if (
+      !cached ||
+      cached.root !== health.root ||
+      cached.path !== state.chosenFolder ||
+      cached.recursive !== state.recursive ||
+      !Array.isArray(cached.videos)
+    ) {
+      return false;
+    }
+    state.videos = cached.videos;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function saveLibraryCache() {
+  if (!state.health?.rootSelected) return;
+  try {
+    sessionStorage.setItem(
+      LIBRARY_CACHE_KEY,
+      JSON.stringify({
+        root: state.health.root,
+        path: state.chosenFolder,
+        recursive: state.recursive,
+        videos: state.videos,
+      }),
+    );
+  } catch {
+    // Large libraries or privacy settings can make session storage unavailable.
+  }
+}
+
+function escapeHTML(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes)) return "—";
+  const sign = bytes < 0 ? "-" : "";
+  let value = Math.abs(bytes);
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index += 1;
+  }
+  return `${sign}${value.toFixed(index === 0 ? 0 : value >= 100 ? 0 : 1)} ${units[index]}`;
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "—";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = Math.round(seconds % 60);
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`
+    : `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+function formatPercent(value) {
+  return `${Math.abs(value || 0).toFixed(1)}%`;
+}
+
+function storagePerMinute(bytesPerSecond) {
+  return formatBytes(Math.max(0, bytesPerSecond || 0) * 60);
+}
+
+function storageIntensity(bytesPerSecond) {
+  const megabytesPerMinute = ((bytesPerSecond || 0) * 60) / 1_000_000;
+  if (megabytesPerMinute >= 150) {
+    return { label: "Very heavy", tone: "very-heavy" };
+  }
+  if (megabytesPerMinute >= 50) {
+    return { label: "Heavy", tone: "heavy" };
+  }
+  if (megabytesPerMinute >= 15) {
+    return { label: "Moderate", tone: "moderate" };
+  }
+  return { label: "Light", tone: "light" };
+}
+
+function mediaURL(path) {
+  return `/api/media?path=${encodeURIComponent(path)}`;
+}
+
+function thumbnailURL(path) {
+  return `/api/thumbnail?path=${encodeURIComponent(path)}`;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...options.headers,
+    },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+function toast(message, tone = "good") {
+  const item = document.createElement("div");
+  item.className = `toast ${tone}`;
+  item.innerHTML = `<span>${tone === "good" ? icons.check : "!"}</span>${escapeHTML(message)}`;
+  document.querySelector("#toast-region").append(item);
+  setTimeout(() => item.remove(), 4500);
+}
+
+function selectedBytes() {
+  return state.videos
+    .filter((video) => state.selected.has(video.path))
+    .reduce((total, video) => total + video.size, 0);
+}
+
+function pendingReviewTasks() {
+  return state.jobs.flatMap((job) =>
+    job.tasks
+      .filter((task) => task.state === "completed" && !task.reviewDecision)
+      .map((task) => ({ ...task, jobId: job.id, jobCreatedAt: job.createdAt })),
+  );
+}
+
+function activeJobs() {
+  return state.jobs.filter((job) => job.status === "queued" || job.status === "running");
+}
+
+function queueJobs() {
+  return state.jobs.filter(
+    (job) =>
+      job.status === "queued" ||
+      job.status === "running" ||
+      job.tasks.some((task) => task.state === "failed"),
+  );
+}
+
+function shell(content) {
+  const reviews = pendingReviewTasks().length;
+  const running = activeJobs().length;
+  return `
+    <div class="shell">
+      <aside class="sidebar">
+        <button class="brand" data-view="library" aria-label="Squeeze home">
+          <span class="brand-mark"><i></i><i></i><i></i></span>
+          <span>SQUEEZE</span>
+        </button>
+        <nav aria-label="Primary navigation">
+          ${navItem("library", "Library", icons.library)}
+          ${navItem("encode", "Encode", icons.encode, state.selected.size || "")}
+          ${navItem("queue", "Queue", icons.queue, running || "")}
+          ${navItem("review", "Review", icons.review, reviews || "")}
+        </nav>
+        <div class="sidebar-foot">
+          <span class="status-dot"></span>
+          <div>
+            <strong>Local engine</strong>
+            <small>${escapeHTML(
+              state.health?.rootSelected
+                ? "FFmpeg ready"
+                : state.health?.ffmpeg
+                  ? "Choose a folder"
+                  : "Connecting…",
+            )}</small>
+          </div>
+        </div>
+      </aside>
+      <main>
+        ${content}
+      </main>
+      ${state.folderDialog ? folderDialog() : ""}
+      ${state.rootDialog ? rootPathDialog() : ""}
+      ${state.compare ? compareDialog() : ""}
+    </div>
+  `;
+}
+
+function navItem(view, label, icon, badge = "") {
+  return `
+    <button class="nav-item ${state.view === view ? "active" : ""}" data-view="${view}">
+      ${icon}<span>${label}</span>${badge ? `<em>${badge}</em>` : ""}
+    </button>
+  `;
+}
+
+function pageHeader(eyebrow, title, copy, action = "") {
+  return `
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">${eyebrow}</p>
+        <h1>${title}</h1>
+        <p class="lede">${copy}</p>
+      </div>
+      ${action}
+    </header>
+  `;
+}
+
+function render() {
+  if (comparisonSyncCleanup) {
+    comparisonSyncCleanup();
+    comparisonSyncCleanup = null;
+  }
+  if (libraryLoadObserver) {
+    libraryLoadObserver.disconnect();
+    libraryLoadObserver = null;
+  }
+  const content =
+    state.view === "library"
+      ? libraryView()
+      : state.view === "encode"
+        ? encodeView()
+        : state.view === "queue"
+          ? queueView()
+          : reviewView();
+  app.innerHTML = shell(content);
+  if (state.view === "library") {
+    requestAnimationFrame(setupLibraryInfiniteScroll);
+  }
+}
+
+function sortedVideos() {
+  const term = state.search.trim().toLowerCase();
+  const list = state.videos.filter(
+    (video) =>
+      !term ||
+      video.name.toLowerCase().includes(term) ||
+      video.directory.toLowerCase().includes(term),
+  );
+  const selectors = {
+    opportunity: (video) => video.bytesPerSecond,
+    size: (video) => video.size,
+    duration: (video) => video.duration,
+    resolution: (video) => video.width * video.height,
+    name: (video) => video.name.toLowerCase(),
+  };
+  const selector = selectors[state.sort];
+  return list.sort((a, b) => {
+    const av = selector(a);
+    const bv = selector(b);
+    const comparison = typeof av === "string" ? av.localeCompare(bv) : av - bv;
+    return state.sortDirection === "asc" ? comparison : -comparison;
+  });
+}
+
+function libraryView() {
+  const videos = sortedVideos();
+  const visibleVideos = videos.slice(0, state.libraryVisibleCount);
+  const rootLocked = state.jobs.length > 0;
+  const action = `
+    <button class="button primary" data-action="open-root-dialog" ${rootLocked ? "disabled" : ""} title="${rootLocked ? "Restart Squeeze to choose a different media root after creating jobs" : ""}">
+      ${icons.folder}<span>${rootLocked ? "Folder locked for this session" : state.health?.rootSelected ? "Change media path" : "Set media path"}</span>
+    </button>`;
+  return `
+    <section class="page">
+      ${pageHeader(
+        "Local media library",
+        "Find the heavy hitters.",
+        "Storage per minute is file size divided by runtime. Higher values surface space-heavy videos worth reviewing—not a promised savings percentage.",
+        action,
+      )}
+      ${state.health?.rootSelected ? folderRibbon() : rootChooser()}
+      ${state.health?.rootSelected ? libraryToolbar(videos) : ""}
+      ${
+        state.scanning
+          ? scanSkeleton()
+          : !state.health?.rootSelected
+            ? ""
+          : videos.length
+            ? `
+              ${libraryItems(visibleVideos)}
+              ${libraryLoadMore(visibleVideos.length, videos.length)}`
+            : emptyLibrary()
+      }
+      ${state.selected.size ? selectionDock() : ""}
+    </section>
+  `;
+}
+
+function folderRibbon() {
+  return `
+    <section class="folder-ribbon">
+      <div class="folder-icon">${icons.folder}</div>
+      <div>
+        <span>Scanning from</span>
+        <strong>${escapeHTML(state.chosenFolder === "." ? state.health?.rootName || "Media root" : state.chosenFolder)}</strong>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="recursive" ${state.recursive ? "checked" : ""} />
+        <span class="toggle"></span>
+        Include nested folders
+      </label>
+      <button class="button quiet" data-action="open-folder">Browse inside</button>
+      <button class="button quiet" data-action="scan" ${state.scanning ? "disabled" : ""}>
+        ${state.scanning ? `<span class="spinner"></span> Scanning…` : "Rescan"}
+      </button>
+    </section>
+  `;
+}
+
+function rootChooser() {
+  return `
+    <div class="root-chooser">
+      <div class="empty-orbit">${icons.folder}<i></i></div>
+      <p class="eyebrow">No media folder selected</p>
+      <h2>Tell Squeeze where your videos live.</h2>
+      <p>Paste an absolute Linux or Windows path. Under WSL, paths such as <code>C:\\Users\\you\\Videos</code> are translated automatically.</p>
+      ${rootPathEntry("root-path")}
+      <div class="root-divider"><span>or</span></div>
+      <button class="button quiet" data-action="pick-root" ${state.picking ? "disabled" : ""}>
+        ${icons.folder} ${state.picking ? "Folder browser is open…" : "Use system folder browser"}
+      </button>
+    </div>
+  `;
+}
+
+function rootPathEntry(id) {
+  return `
+    <div class="path-entry">
+      <label for="${id}">Media folder path</label>
+      <div>
+        <input id="${id}" data-root-input value="${escapeHTML(state.rootInput)}" placeholder="/mnt/c/Users/you/Videos" autocomplete="off" spellcheck="false" />
+        <button class="button primary" data-action="set-root" ${state.settingRoot ? "disabled" : ""}>
+          ${state.settingRoot ? `<span class="spinner"></span> Checking…` : `Open folder ${icons.chevron}`}
+        </button>
+      </div>
+      <small>Examples: <code>/home/you/Videos</code>, <code>/mnt/d/Media</code>, or <code>D:\\Media</code></small>
+    </div>
+  `;
+}
+
+function libraryToolbar(videos) {
+  const allSelected = videos.length && videos.every((video) => state.selected.has(video.path));
+  return `
+    <div class="library-toolbar">
+      <label class="check-row">
+        <input type="checkbox" data-action="select-all" ${allSelected ? "checked" : ""} />
+        <span></span>
+        ${videos.length} video${videos.length === 1 ? "" : "s"}
+      </label>
+      <div class="toolbar-right">
+        <label class="search-box">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+          <input id="search" value="${escapeHTML(state.search)}" placeholder="Filter videos" />
+        </label>
+        <label class="select-box">
+          <span>Sort</span>
+          <select id="sort">
+            <option value="opportunity" ${state.sort === "opportunity" ? "selected" : ""}>Storage per minute · ${state.sort === "opportunity" && state.sortDirection === "asc" ? "lowest" : "highest"}</option>
+            <option value="size" ${state.sort === "size" ? "selected" : ""}>${state.sort === "size" && state.sortDirection === "asc" ? "Smallest" : "Largest"} size</option>
+            <option value="duration" ${state.sort === "duration" ? "selected" : ""}>${state.sort === "duration" && state.sortDirection === "asc" ? "Shortest" : "Longest"} duration</option>
+            <option value="name" ${state.sort === "name" ? "selected" : ""}>Name ${state.sort === "name" && state.sortDirection === "desc" ? "Z–A" : "A–Z"}</option>
+          </select>
+        </label>
+        <div class="layout-switch" aria-label="Library layout">
+          <button data-action="set-layout" data-layout="grid" class="${state.libraryLayout === "grid" ? "active" : ""}" aria-label="Grid view" title="Grid view">${icons.grid}</button>
+          <button data-action="set-layout" data-layout="table" class="${state.libraryLayout === "table" ? "active" : ""}" aria-label="Table view" title="Table view">${icons.table}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function libraryItems(videos) {
+  if (state.libraryLayout === "table") {
+    return `
+      <div class="video-table-wrap">
+        <table class="video-table">
+          <thead>
+            <tr>
+              <th class="select-column"><span class="visually-hidden">Select</span></th>
+              ${tableSortHeader("name", "Video")}
+              ${tableSortHeader("size", "Size")}
+              ${tableSortHeader("opportunity", "Storage / min")}
+              ${tableSortHeader("duration", "Length")}
+              ${tableSortHeader("resolution", "Resolution")}
+              <th>Codec</th>
+            </tr>
+          </thead>
+          <tbody data-library-items data-rendered-count="${videos.length}">
+            ${videos.map(videoTableRow).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+  return `
+    <div class="video-grid" data-library-items data-rendered-count="${videos.length}">
+      ${videos.map(videoCard).join("")}
+    </div>
+  `;
+}
+
+function tableSortHeader(field, label) {
+  const active = state.sort === field;
+  const direction = active ? state.sortDirection : "none";
+  const ariaSort = active ? (direction === "asc" ? "ascending" : "descending") : "none";
+  return `
+    <th aria-sort="${ariaSort}">
+      <button data-action="sort-library" data-sort="${field}" class="${active ? "active" : ""}">
+        ${label}<span>${active ? (direction === "asc" ? "↑" : "↓") : "↕"}</span>
+      </button>
+    </th>
+  `;
+}
+
+function videoCard(video, index) {
+  const checked = state.selected.has(video.path);
+  const intensity = storageIntensity(video.bytesPerSecond);
+  const perMinute = storagePerMinute(video.bytesPerSecond);
+  return `
+    <article class="video-card ${checked ? "selected" : ""}" style="--delay:${Math.min(index, 10) * 35}ms">
+      <button class="poster" data-action="preview" data-path="${escapeHTML(video.path)}" aria-label="Preview ${escapeHTML(video.name)}">
+        <img src="${thumbnailURL(video.path)}" alt="" loading="lazy" />
+        <span class="play">${icons.play}</span>
+        <span class="duration">${formatDuration(video.duration)}</span>
+        <span class="codec">${escapeHTML(video.codec || "video")}</span>
+      </button>
+      <div class="card-body" data-action="toggle-video" data-path="${escapeHTML(video.path)}">
+        <label class="card-check check-row">
+          <input type="checkbox" data-action="select-video" data-path="${escapeHTML(video.path)}" ${checked ? "checked" : ""} />
+          <span></span>
+        </label>
+        <div class="card-copy">
+          <h3 title="${escapeHTML(video.name)}">${escapeHTML(video.name)}</h3>
+          <p>${escapeHTML(video.directory === "." ? "Root folder" : video.directory)}</p>
+        </div>
+        <dl class="metrics">
+          <div><dt>Size</dt><dd>${formatBytes(video.size)}</dd></div>
+          <div><dt>Length</dt><dd>${formatDuration(video.duration)}</dd></div>
+          <div><dt>Frame</dt><dd>${video.width}×${video.height}</dd></div>
+        </dl>
+        <div class="storage-ratio" title="File size divided by playback duration. A higher number means every minute occupies more storage, but it is not a guaranteed compression saving.">
+          <div>
+            <span>Size ÷ duration</span>
+            <strong>${perMinute}<small>/ min</small></strong>
+          </div>
+          <em class="${intensity.tone}">${intensity.label}<small> storage rate</small></em>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function videoTableRow(video) {
+  const checked = state.selected.has(video.path);
+  const intensity = storageIntensity(video.bytesPerSecond);
+  return `
+    <tr class="video-table-row ${checked ? "selected" : ""}" data-action="toggle-video" data-path="${escapeHTML(video.path)}">
+      <td class="select-column">
+        <label class="table-check check-row" aria-label="Select ${escapeHTML(video.name)}">
+          <input type="checkbox" data-action="select-video" data-path="${escapeHTML(video.path)}" ${checked ? "checked" : ""} />
+          <span></span>
+        </label>
+      </td>
+      <td>
+        <button class="table-video-cell" data-action="preview" data-path="${escapeHTML(video.path)}" title="Preview ${escapeHTML(video.name)}">
+          <img src="${thumbnailURL(video.path)}" alt="" loading="lazy" />
+          <span>
+            <strong>${escapeHTML(video.name)}</strong>
+            <small>${escapeHTML(video.directory === "." ? "Root folder" : video.directory)}</small>
+          </span>
+        </button>
+      </td>
+      <td class="numeric"><strong>${formatBytes(video.size)}</strong></td>
+      <td class="numeric ratio-cell">
+        <strong>${storagePerMinute(video.bytesPerSecond)}/min</strong>
+        <small class="${intensity.tone}">${intensity.label}</small>
+      </td>
+      <td class="numeric">${formatDuration(video.duration)}</td>
+      <td class="numeric">${video.width}×${video.height}</td>
+      <td><span class="table-codec">${escapeHTML(video.codec || "video")}</span></td>
+    </tr>
+  `;
+}
+
+function selectionDock() {
+  return `
+    <div class="selection-dock">
+      <div class="selection-count"><strong>${state.selected.size}</strong><span>selected</span></div>
+      <div class="dock-divider"></div>
+      <div><small>Source size</small><strong>${formatBytes(selectedBytes())}</strong></div>
+      <button class="button primary" data-view="encode">
+        Configure compression ${icons.chevron}
+      </button>
+    </div>
+  `;
+}
+
+function updateSelectionUI() {
+  document.querySelectorAll('[data-action="select-video"]').forEach((input) => {
+    const selected = state.selected.has(input.dataset.path);
+    input.checked = selected;
+    input.closest(".video-card, .video-table-row")?.classList.toggle("selected", selected);
+  });
+
+  const visible = sortedVideos();
+  const selectAll = document.querySelector('[data-action="select-all"]');
+  if (selectAll) {
+    const selectedVisible = visible.filter((video) => state.selected.has(video.path)).length;
+    selectAll.checked = visible.length > 0 && selectedVisible === visible.length;
+    selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
+  }
+
+  const existingDock = document.querySelector(".selection-dock");
+  if (state.selected.size) {
+    if (existingDock) {
+      existingDock.outerHTML = selectionDock();
+    } else {
+      document.querySelector("main .page")?.insertAdjacentHTML("beforeend", selectionDock());
+    }
+  } else {
+    existingDock?.remove();
+  }
+
+  const encodeNav = document.querySelector('.nav-item[data-view="encode"]');
+  const badge = encodeNav?.querySelector("em");
+  if (state.selected.size) {
+    if (badge) badge.textContent = state.selected.size;
+    else encodeNav?.insertAdjacentHTML("beforeend", `<em>${state.selected.size}</em>`);
+  } else {
+    badge?.remove();
+  }
+}
+
+function emptyLibrary() {
+  return `
+    <div class="empty-state">
+      <div class="empty-orbit">${icons.folder}<i></i></div>
+      <p class="eyebrow">Ready when you are</p>
+      <h2>No videos found in this folder.</h2>
+      <p>Nothing is uploaded. Squeeze reads and writes directly on this machine.</p>
+      <button class="button primary" data-action="open-folder">${icons.folder} Browse inside media root</button>
+    </div>
+  `;
+}
+
+function scanSkeleton() {
+  return `<div class="video-grid">${Array.from({ length: 6 }, () => `<div class="skeleton-card"><i></i><span></span><span></span></div>`).join("")}</div>`;
+}
+
+function libraryLoadMore(shown, total) {
+  if (shown >= total) return "";
+  return `
+    <div class="library-load-more" data-library-sentinel>
+      <small>Showing ${shown.toLocaleString()} of ${total.toLocaleString()} videos</small>
+      <button class="button quiet" data-action="load-more-videos">Load ${Math.min(LIBRARY_PAGE_SIZE, total - shown)} more</button>
+    </div>
+  `;
+}
+
+function setupLibraryInfiniteScroll() {
+  const sentinel = document.querySelector("[data-library-sentinel]");
+  if (!sentinel || !("IntersectionObserver" in window)) return;
+  libraryLoadObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadMoreLibraryVideos();
+    },
+    { rootMargin: "600px 0px" },
+  );
+  libraryLoadObserver.observe(sentinel);
+}
+
+function loadMoreLibraryVideos() {
+  const container = document.querySelector("[data-library-items][data-rendered-count]");
+  const sentinel = document.querySelector("[data-library-sentinel]");
+  if (!container || !sentinel) return;
+
+  const videos = sortedVideos();
+  const start = Number(container.dataset.renderedCount || 0);
+  if (start >= videos.length) {
+    sentinel.remove();
+    libraryLoadObserver?.disconnect();
+    libraryLoadObserver = null;
+    return;
+  }
+
+  const end = Math.min(start + LIBRARY_PAGE_SIZE, videos.length);
+  const renderer = state.libraryLayout === "table" ? videoTableRow : videoCard;
+  container.insertAdjacentHTML(
+    "beforeend",
+    videos
+      .slice(start, end)
+      .map((video, index) => renderer(video, start + index))
+      .join(""),
+  );
+  container.dataset.renderedCount = String(end);
+  state.libraryVisibleCount = end;
+
+  if (end >= videos.length) {
+    sentinel.remove();
+    libraryLoadObserver?.disconnect();
+    libraryLoadObserver = null;
+  } else {
+    sentinel.querySelector("small").textContent =
+      `Showing ${end.toLocaleString()} of ${videos.length.toLocaleString()} videos`;
+    sentinel.querySelector("button").textContent =
+      `Load ${Math.min(LIBRARY_PAGE_SIZE, videos.length - end)} more`;
+  }
+}
+
+function folderDialog() {
+  const parts = state.folder.path === "." ? [] : state.folder.path.split("/");
+  return `
+    <div class="modal-backdrop" data-action="close-folder">
+      <section class="modal folder-modal" role="dialog" aria-modal="true" aria-labelledby="folder-title">
+        <button class="modal-close" data-action="close-folder" aria-label="Close">×</button>
+        <p class="eyebrow">Media root</p>
+        <h2 id="folder-title">Choose a folder</h2>
+        <p class="modal-copy">Squeeze can only see folders beneath <strong>${escapeHTML(state.health?.root || "the configured root")}</strong>.</p>
+        <div class="breadcrumbs">
+          <button data-folder=".">${escapeHTML(state.health?.rootName || "Root")}</button>
+          ${parts
+            .map((part, index) => {
+              const path = parts.slice(0, index + 1).join("/");
+              return `<span>/</span><button data-folder="${escapeHTML(path)}">${escapeHTML(part)}</button>`;
+            })
+            .join("")}
+        </div>
+        <div class="folder-list">
+          ${
+            state.folder.path !== "."
+              ? `<button class="folder-row parent" data-folder="${escapeHTML(state.folder.parent)}"><span>${icons.folder}</span><div><strong>Go up</strong><small>${escapeHTML(state.folder.parent)}</small></div>${icons.chevron}</button>`
+              : ""
+          }
+          ${
+            state.folder.folders.length
+              ? state.folder.folders
+                  .map(
+                    (folder) => `
+                    <button class="folder-row" data-folder="${escapeHTML(folder.path)}">
+                      <span>${icons.folder}</span><div><strong>${escapeHTML(folder.name)}</strong><small>${escapeHTML(folder.path)}</small></div>${icons.chevron}
+                    </button>`,
+                  )
+                  .join("")
+              : `<div class="folder-empty">No subfolders here. You can still choose this folder.</div>`
+          }
+        </div>
+        <footer class="modal-actions">
+          <button class="button quiet" data-action="close-folder">Cancel</button>
+          <button class="button primary" data-action="choose-current">Choose this folder</button>
+        </footer>
+      </section>
+    </div>
+  `;
+}
+
+function rootPathDialog() {
+  return `
+    <div class="modal-backdrop" data-action="close-root-dialog">
+      <section class="modal root-modal" role="dialog" aria-modal="true" aria-labelledby="root-title">
+        <button class="modal-close" data-action="close-root-dialog" aria-label="Close">×</button>
+        <p class="eyebrow">Local media access</p>
+        <h2 id="root-title">Set the media folder path</h2>
+        <p class="modal-copy">Squeeze will only expose this directory and its nested folders to the web interface.</p>
+        ${rootPathEntry("root-path-dialog")}
+        <div class="root-divider"><span>optional</span></div>
+        <button class="button quiet wide" data-action="pick-root">${icons.folder} Use system folder browser</button>
+      </section>
+    </div>
+  `;
+}
+
+function encodeView() {
+  const count = state.selected.size;
+  const encoder = selectedEncoder();
+  return `
+    <section class="page">
+      ${pageHeader(
+        "Compression recipe",
+        "Shape the output.",
+        "CRF controls quality; preset controls encoding time. Start balanced, then review before removing anything.",
+      )}
+      <div class="encode-layout">
+        <section class="settings-panel">
+          <div class="panel-heading"><div><p class="eyebrow">Video encoder</p><h2>Choose the compression engine</h2></div><span class="engine-pill">${escapeHTML(encoder.label)}</span></div>
+          ${encoderPicker()}
+          <div class="preset-strip">
+            ${recipeButton("smaller", "Smaller", "CRF 28 · slow", 28, "slow")}
+            ${recipeButton("balanced", "Balanced", "CRF 23 · medium", 23, "medium")}
+            ${recipeButton("quality", "High quality", "CRF 19 · slow", 19, "slow")}
+          </div>
+          <div class="setting-grid">
+            <label class="setting">
+              <span><strong>${encoder.hardware ? "Quality level" : "Constant quality"}</strong><small>Lower is higher quality and larger</small></span>
+              <output id="crf-output">${state.settings.crf}</output>
+              <input type="range" id="crf" min="16" max="32" value="${state.settings.crf}" />
+              <div class="range-labels"><span>Higher quality</span><span>Smaller file</span></div>
+            </label>
+            <label class="setting">
+              <span><strong>Speed preset</strong><small>Slower usually compresses more efficiently</small></span>
+              <select id="preset">
+                ${["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
+                  .map((value) => `<option ${state.settings.preset === value ? "selected" : ""}>${value}</option>`)
+                  .join("")}
+              </select>
+            </label>
+            <label class="setting">
+              <span><strong>Maximum height</strong><small>Only downscales larger sources</small></span>
+              <select id="maxHeight">
+                ${[
+                  [0, "Keep original"],
+                  [2160, "2160p · 4K"],
+                  [1440, "1440p"],
+                  [1080, "1080p"],
+                  [720, "720p"],
+                  [480, "480p"],
+                ]
+                  .map(([value, label]) => `<option value="${value}" ${state.settings.maxHeight === value ? "selected" : ""}>${label}</option>`)
+                  .join("")}
+              </select>
+            </label>
+          </div>
+          <div class="panel-heading divided"><div><p class="eyebrow">Output</p><h2>Audio & files</h2></div></div>
+          <div class="form-grid">
+            ${selectField("audio", "Audio", [["aac", "AAC encode"], ["copy", "Copy source"], ["none", "Remove audio"]])}
+            <label><span>AAC bitrate</span><div class="input-suffix"><input id="audioBitrate" type="number" min="48" max="512" value="${state.settings.audioBitrate}" /><i>kbps</i></div></label>
+            ${selectField("container", "Container", [["mp4", "MP4"], ["mkv", "Matroska (MKV)"]])}
+            <label><span>Filename postfix</span><input id="postfix" value="${escapeHTML(state.settings.postfix)}" /></label>
+          </div>
+        </section>
+        <aside class="run-panel">
+          <p class="eyebrow">Run summary</p>
+          <div class="big-number">${count}</div>
+          <h2>video${count === 1 ? "" : "s"} queued</h2>
+          <p>${formatBytes(selectedBytes())} of source media</p>
+          <div class="run-rule"></div>
+          <fieldset>
+            <legend>Execution</legend>
+            <label class="radio-card ${state.settings.mode === "sequential" ? "active" : ""}">
+              <input type="radio" name="mode" value="sequential" ${state.settings.mode === "sequential" ? "checked" : ""}/>
+              <span><strong>Sequential</strong><small>One at a time · gentler on the system</small></span>
+            </label>
+            <label class="radio-card ${state.settings.mode === "parallel" ? "active" : ""}">
+              <input type="radio" name="mode" value="parallel" ${state.settings.mode === "parallel" ? "checked" : ""}/>
+              <span><strong>Parallel</strong><small>Faster throughput · higher CPU use</small></span>
+            </label>
+          </fieldset>
+          <label class="parallel-count ${state.settings.mode === "parallel" ? "" : "disabled"}">
+            <span>Concurrent encodes</span>
+            <input id="parallelism" type="number" min="2" max="8" value="${state.settings.parallelism}" ${state.settings.mode !== "parallel" ? "disabled" : ""} />
+          </label>
+          <div class="safety-note"><span>${icons.spark}</span><p><strong>Review comes first.</strong> Originals remain untouched until you explicitly remove them.</p></div>
+          <button class="button primary wide" data-action="start-job" ${count ? "" : "disabled"}>
+            Start compression ${icons.chevron}
+          </button>
+          ${count ? "" : `<button class="text-button" data-view="library">Return to the library to select videos</button>`}
+        </aside>
+      </div>
+    </section>
+  `;
+}
+
+function encoderOptions() {
+  return state.health?.encoders?.length
+    ? state.health.encoders
+    : [
+        {
+          id: "libx264",
+          label: "H.264 · x264",
+          codec: "H.264",
+          hardware: false,
+          vendor: "CPU",
+          description: "Best compatibility and a dependable default.",
+        },
+      ];
+}
+
+function selectedEncoder() {
+  return (
+    encoderOptions().find((encoder) => encoder.id === state.settings.videoEncoder) ||
+    encoderOptions()[0]
+  );
+}
+
+function encoderPicker() {
+  const options = encoderOptions();
+  const software = options.filter((encoder) => !encoder.hardware);
+  const hardware = options.filter((encoder) => encoder.hardware);
+  const optionMarkup = (encoder) =>
+    `<option value="${escapeHTML(encoder.id)}" ${encoder.id === state.settings.videoEncoder ? "selected" : ""}>${escapeHTML(encoder.label)} · ${encoder.vendor}</option>`;
+  return `
+    <div class="encoder-select-panel">
+      <label for="videoEncoder">Compression engine</label>
+      <select id="videoEncoder">
+        ${software.length ? `<optgroup label="Software · CPU">${software.map(optionMarkup).join("")}</optgroup>` : ""}
+        ${hardware.length ? `<optgroup label="Hardware · GPU">${hardware.map(optionMarkup).join("")}</optgroup>` : ""}
+      </select>
+      <div class="encoder-summary">
+        <span class="encoder-kind">${selectedEncoder().hardware ? "GPU" : "CPU"}</span>
+        <p><strong>${escapeHTML(selectedEncoder().codec)}</strong>${escapeHTML(selectedEncoder().description)}</p>
+      </div>
+    </div>
+    ${
+      selectedEncoder().hardware
+        ? `<p class="encoder-warning">${icons.spark}<span>FFmpeg supports this encoder, but the job still requires a compatible ${escapeHTML(selectedEncoder().vendor)} GPU and driver.</span></p>`
+        : selectedEncoder().codec.includes("H.265")
+          ? `<p class="encoder-warning">${icons.spark}<span>HEVC usually produces smaller files, but browser playback support varies.</span></p>`
+          : ""
+    }
+  `;
+}
+
+function recipeButton(key, title, copy, crf, preset) {
+  const active = state.settings.crf === crf && state.settings.preset === preset;
+  return `<button class="${active ? "active" : ""}" data-recipe="${key}" data-crf="${crf}" data-preset="${preset}"><strong>${title}</strong><small>${copy}</small></button>`;
+}
+
+function selectField(id, label, options) {
+  return `<label><span>${label}</span><select id="${id}">${options
+    .map(([value, title]) => `<option value="${value}" ${state.settings[id] === value ? "selected" : ""}>${title}</option>`)
+    .join("")}</select></label>`;
+}
+
+function queueView() {
+  const jobs = queueJobs();
+  const reviews = pendingReviewTasks().length;
+  return `
+    <section class="page">
+      ${pageHeader("Encoding activity", "The compression queue.", "Follow every encode without babysitting the terminal. Running jobs refresh automatically.")}
+      ${
+        jobs.length
+          ? `<div class="jobs">${jobs.map(jobCard).join("")}</div>`
+          : `<div class="empty-state compact"><div class="empty-orbit">${icons.queue}<i></i></div><h2>No active jobs.</h2><p>${reviews ? `${reviews} completed video${reviews === 1 ? " is" : "s are"} waiting for review.` : "Select videos in the library and configure your next run."}</p><button class="button primary" data-view="${reviews ? "review" : "library"}">${reviews ? "Review outputs" : "Open library"}</button></div>`
+      }
+    </section>
+  `;
+}
+
+function jobCard(job) {
+  const running = job.status === "queued" || job.status === "running";
+  const visibleTasks = running ? job.tasks : job.tasks.filter((task) => task.state === "failed");
+  const hasPendingReviews = job.tasks.some(
+    (task) => task.state === "completed" && !task.reviewDecision,
+  );
+  const finished = job.tasks.filter((task) => task.state === "completed" || task.state === "failed").length;
+  const progress = job.tasks.length
+    ? (job.tasks.reduce((sum, task) => sum + task.progress, 0) / job.tasks.length) * 100
+    : 0;
+  return `
+    <article class="job-card">
+      <header>
+        <div class="job-state ${job.status}"><i></i>${job.status.replaceAll("_", " ")}</div>
+        <div><strong>${finished} / ${job.tasks.length}</strong><span> files</span></div>
+        <div><strong>${job.settings.mode}</strong><span> execution</span></div>
+        <div class="job-savings"><strong>${job.totalOutputBytes ? formatBytes(job.savedBytes) : "Calculating"}</strong><span> saved</span></div>
+      </header>
+      <div class="overall-progress"><i style="width:${progress}%"></i></div>
+      <div class="task-list">
+        ${visibleTasks.map(taskRow).join("")}
+      </div>
+      ${
+        job.status.startsWith("completed")
+          ? `<footer><span>${job.status === "completed" ? icons.check : "!"} ${job.status === "completed" ? "Finished" : "Finished with errors"}</span>${hasPendingReviews ? `<button class="button quiet" data-view="review">Review outputs</button>` : ""}</footer>`
+          : ""
+      }
+    </article>
+  `;
+}
+
+function taskRow(task) {
+  const displayState = task.rejected ? "compressed copy rejected" : task.speed || task.state;
+  return `
+    <div class="task-row">
+      <div class="task-icon ${task.rejected ? "rejected" : task.state}">${task.rejected ? "×" : task.state === "completed" ? icons.check : task.state === "failed" ? "!" : icons.play}</div>
+      <div class="task-main">
+        <div><strong>${escapeHTML(task.name)}</strong><span>${escapeHTML(displayState)}</span></div>
+        <div class="task-progress"><i style="width:${task.progress * 100}%"></i></div>
+        ${task.error ? `<p class="task-error">${escapeHTML(task.error)}</p>` : ""}
+      </div>
+      <div class="task-size">
+        <strong>${task.outputBytes ? formatBytes(task.outputBytes) : `${Math.round(task.progress * 100)}%`}</strong>
+        <span>${task.outputBytes ? `${task.savedPercent >= 0 ? "↓" : "↑"} ${formatPercent(task.savedPercent)}` : formatBytes(task.inputBytes)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function reviewView() {
+  const tasks = pendingReviewTasks();
+  const totalSaved = tasks.reduce((sum, task) => sum + task.savedBytes, 0);
+  return `
+    <section class="page">
+      ${pageHeader(
+        "Quality control",
+        "Keep what looks right.",
+        "Compare both versions, inspect the saving, and make the final call. Nothing is removed automatically.",
+      )}
+      ${
+        tasks.length
+          ? `
+            <div class="review-summary">
+              <div><span>Ready to review</span><strong>${tasks.length}</strong></div>
+              <div><span>Total space saved</span><strong>${formatBytes(totalSaved)}</strong></div>
+              <div><span>Average reduction</span><strong>${formatPercent(tasks.reduce((sum, task) => sum + task.savedPercent, 0) / tasks.length)}</strong></div>
+            </div>
+            <div class="review-list">${tasks.map(reviewRow).join("")}</div>`
+          : `<div class="empty-state compact"><div class="empty-orbit">${icons.review}<i></i></div><h2>Nothing to compare yet.</h2><p>Completed encodes will appear here with both versions ready to inspect.</p><button class="button primary" data-view="queue">View queue</button></div>`
+      }
+    </section>
+  `;
+}
+
+function reviewRow(task) {
+  const increased = task.savedBytes < 0;
+  return `
+    <article class="review-row">
+      <img src="${thumbnailURL(task.outputPath)}" alt="" />
+      <div class="review-copy">
+        <p>${task.originalDeleted ? "Original removed" : "Ready for review"}</p>
+        <h3>${escapeHTML(task.name)}</h3>
+        <span>${escapeHTML(task.outputPath)}</span>
+      </div>
+      <div class="size-journey">
+        <div><small>Original</small><strong>${formatBytes(task.inputBytes)}</strong></div>
+        <span>${icons.chevron}</span>
+        <div><small>Compressed</small><strong>${formatBytes(task.outputBytes)}</strong></div>
+      </div>
+      <div class="saving ${increased ? "bad" : ""}">
+        <strong>${increased ? "+" : "−"}${formatPercent(task.savedPercent)}</strong>
+        <span>${increased ? "larger" : `${formatBytes(task.savedBytes)} saved`}</span>
+      </div>
+      <button class="button primary" data-action="compare" data-job="${task.jobId}" data-task="${task.id}">
+        Compare ${icons.chevron}
+      </button>
+    </article>
+  `;
+}
+
+function compareDialog() {
+  const task = state.compare;
+  const preview = task.id === "preview";
+  if (preview) return previewDialog(task);
+  return `
+    <div class="modal-backdrop compare-backdrop">
+      <section class="modal compare-modal" role="dialog" aria-modal="true" aria-labelledby="compare-title">
+        <header>
+          <div><p class="eyebrow">Side-by-side review</p><h2 id="compare-title">${escapeHTML(task.name)}</h2></div>
+          <button class="modal-close" data-action="close-compare" aria-label="Close">×</button>
+        </header>
+        <div class="compare-grid">
+          ${videoPane("Original", task.inputPath, formatBytes(task.inputBytes))}
+          ${videoPane("Compressed", task.outputPath, formatBytes(task.outputBytes), "new")}
+        </div>
+        <div class="compare-controls">
+          <button class="button quiet" data-action="sync-play">${icons.play} Play together</button>
+          <div class="speed-controls" aria-label="Playback speed">
+            <button class="button quiet" data-action="playback-slower" title="Slow playback down">− Slower</button>
+            <output id="playback-rate">1×</output>
+            <button class="button quiet" data-action="playback-faster" title="Speed playback up">Faster +</button>
+          </div>
+          <label><input type="checkbox" id="sync-seek" checked /> Keep playback synchronized</label>
+          <div class="compare-saving"><span>Space saved</span><strong>${formatBytes(task.savedBytes)} · ${formatPercent(task.savedPercent)}</strong></div>
+        </div>
+        <footer>
+          <p>${task.originalDeleted ? "The original has been removed." : "Keep either version, or keep both. Destructive actions require confirmation."}</p>
+          <button class="button danger subtle" data-action="reject-compressed" data-job="${task.jobId}" data-task="${task.id}" ${task.originalDeleted ? "disabled" : ""}>
+            Reject · delete compressed
+          </button>
+          <button class="button danger" data-action="delete-original" data-job="${task.jobId}" data-task="${task.id}" ${task.originalDeleted ? "disabled" : ""}>
+            ${task.originalDeleted ? "Original removed" : "Approve · delete original"}
+          </button>
+          <button class="button primary" data-action="keep-both" data-job="${task.jobId}" data-task="${task.id}">Keep both</button>
+        </footer>
+      </section>
+    </div>
+  `;
+}
+
+function previewDialog(video) {
+  return `
+    <div class="modal-backdrop compare-backdrop">
+      <section class="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+        <header>
+          <div><p class="eyebrow">Library preview</p><h2 id="preview-title">${escapeHTML(video.name)}</h2></div>
+          <button class="modal-close" data-action="close-compare" aria-label="Close">×</button>
+        </header>
+        <div class="preview-player">
+          <video controls autoplay preload="metadata" data-playback-video src="${mediaURL(video.inputPath)}"></video>
+          <small>${escapeHTML(video.inputPath)}</small>
+        </div>
+        <footer class="preview-controls">
+          <div class="speed-controls" aria-label="Playback speed">
+            <button class="button quiet" data-action="playback-slower">− Slower</button>
+            <output id="playback-rate">1×</output>
+            <button class="button quiet" data-action="playback-faster">Faster +</button>
+          </div>
+          <button class="button primary" data-action="close-compare">Close preview</button>
+        </footer>
+      </section>
+    </div>
+  `;
+}
+
+function videoPane(label, path, size, badge = "") {
+  return `
+    <div class="video-pane">
+      <div class="pane-label"><span>${label}</span><strong>${size}</strong>${badge ? `<i>New</i>` : ""}</div>
+      <video controls preload="metadata" data-playback-video data-compare-video src="${mediaURL(path)}"></video>
+      <small>${escapeHTML(path)}</small>
+    </div>
+  `;
+}
+
+async function openFolderDialog(path = state.chosenFolder) {
+  if (!state.health?.rootSelected) {
+    await pickRoot();
+    return;
+  }
+  try {
+    state.folder = await api(`/api/folders?path=${encodeURIComponent(path)}`);
+    state.folderDialog = true;
+    render();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function pickRoot() {
+  if (state.picking) return;
+  state.picking = true;
+  render();
+  try {
+    const result = await api("/api/folders/pick", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (result.cancelled) return;
+    state.health = result;
+    state.rootInput = result.root;
+    state.rootDialog = false;
+    state.chosenFolder = ".";
+    state.videos = [];
+    state.selected.clear();
+    state.folder = await api("/api/folders?path=.");
+    toast(`Media folder selected: ${result.rootName}`);
+    await scan();
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.picking = false;
+    render();
+  }
+}
+
+async function setRootFromInput() {
+  if (state.settingRoot) return;
+  const input = document.querySelector("[data-root-input]");
+  state.rootInput = input?.value.trim() || state.rootInput.trim();
+  if (!state.rootInput) {
+    toast("Enter a folder path", "bad");
+    input?.focus();
+    return;
+  }
+  state.settingRoot = true;
+  render();
+  try {
+    const result = await api("/api/root", {
+      method: "POST",
+      body: JSON.stringify({ path: state.rootInput }),
+    });
+    state.health = result;
+    state.rootInput = result.root;
+    state.rootDialog = false;
+    state.chosenFolder = ".";
+    state.videos = [];
+    state.selected.clear();
+    state.folder = await api("/api/folders?path=.");
+    toast(`Media folder selected: ${result.rootName}`);
+    await scan();
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.settingRoot = false;
+    render();
+  }
+}
+
+async function scan() {
+  state.scanning = true;
+  state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+  state.folderDialog = false;
+  state.selected.clear();
+  saveLibraryPreferences();
+  render();
+  try {
+    const result = await api("/api/scan", {
+      method: "POST",
+      body: JSON.stringify({ path: state.chosenFolder, recursive: state.recursive }),
+    });
+    state.videos = result.videos;
+    saveLibraryCache();
+    if (result.warnings?.length) toast(`${result.warnings.length} file(s) could not be read`, "bad");
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.scanning = false;
+    render();
+  }
+}
+
+function readSettings() {
+  const byId = (id) => document.querySelector(`#${id}`);
+  if (!byId("crf")) return;
+  state.settings.crf = Number(byId("crf").value);
+  state.settings.videoEncoder = byId("videoEncoder").value;
+  state.settings.preset = byId("preset").value;
+  state.settings.maxHeight = Number(byId("maxHeight").value);
+  state.settings.audio = byId("audio").value;
+  state.settings.audioBitrate = Number(byId("audioBitrate").value);
+  state.settings.container = byId("container").value;
+  state.settings.postfix = byId("postfix").value;
+  state.settings.parallelism = Number(byId("parallelism")?.value || 1);
+}
+
+async function startJob() {
+  readSettings();
+  try {
+    const job = await api("/api/jobs", {
+      method: "POST",
+      body: JSON.stringify({ paths: [...state.selected], settings: state.settings }),
+    });
+    state.jobs.unshift(job);
+    state.selected.clear();
+    state.view = "queue";
+    toast("Compression job started");
+    render();
+    pollJobs();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function loadJobs(renderAfter = true) {
+  try {
+    const previous = new Map(state.jobs.map((job) => [job.id, job]));
+    const data = await api("/api/jobs");
+    state.jobs = data.jobs;
+    for (const job of state.jobs) {
+      const old = previous.get(job.id);
+      if (
+        old &&
+        (old.status === "queued" || old.status === "running") &&
+        job.status.startsWith("completed")
+      ) {
+        const failed = job.tasks.filter((task) => task.state === "failed").length;
+        if (failed) {
+          toast(`Compression finished with ${failed} failed file${failed === 1 ? "" : "s"}`, "bad");
+        } else {
+          toast(
+            `Compression complete · ${formatBytes(job.savedBytes)} saved (${formatPercent(job.savedPercent)})`,
+          );
+        }
+      }
+    }
+    if (state.compare) {
+      const fresh = pendingReviewTasks().find(
+        (task) => task.id === state.compare.id && task.jobId === state.compare.jobId,
+      );
+      if (fresh) state.compare = fresh;
+    }
+    if (renderAfter && !state.compare) render();
+  } catch {
+    // The persistent connection indicator and next user action will surface errors.
+  }
+}
+
+let pollTimer;
+const ACTIVE_POLL_INTERVAL = 3000;
+
+function pollJobs() {
+  clearTimeout(pollTimer);
+  if (state.compare) {
+    if (activeJobs().length) {
+      pollTimer = setTimeout(pollJobs, ACTIVE_POLL_INTERVAL);
+    }
+    return;
+  }
+  if (!activeJobs().length) {
+    return;
+  }
+  loadJobs(state.view === "queue" || state.view === "review").finally(() => {
+    if (activeJobs().length) {
+      pollTimer = setTimeout(pollJobs, ACTIVE_POLL_INTERVAL);
+    }
+  });
+}
+
+function findReview(jobId, taskId) {
+  return pendingReviewTasks().find((task) => task.jobId === jobId && task.id === taskId);
+}
+
+function setupComparisonSync() {
+  const videos = [...document.querySelectorAll("[data-compare-video]")];
+  if (videos.length !== 2) return;
+  const [master, follower] = videos;
+  const listeners = [];
+  const internalSeeks = new WeakSet();
+  let animationFrame;
+
+  const syncEnabled = () => document.querySelector("#sync-seek")?.checked;
+  const listen = (element, event, handler) => {
+    element.addEventListener(event, handler);
+    listeners.push(() => element.removeEventListener(event, handler));
+  };
+  const setTime = (video, time) => {
+    if (!Number.isFinite(time)) return;
+    internalSeeks.add(video);
+    video.currentTime = Math.min(time, Number.isFinite(video.duration) ? video.duration : time);
+    const clear = () => internalSeeks.delete(video);
+    video.addEventListener("seeked", clear, { once: true });
+    setTimeout(clear, 500);
+  };
+  const alignTo = (source, target) => {
+    setTime(target, source.currentTime);
+    target.playbackRate = selectedPlaybackRate;
+  };
+
+  for (const [source, target] of [
+    [master, follower],
+    [follower, master],
+  ]) {
+    listen(source, "seeking", () => {
+      if (!syncEnabled() || internalSeeks.has(source)) return;
+      alignTo(source, target);
+    });
+    listen(source, "play", () => {
+      if (!syncEnabled()) return;
+      if (Math.abs(target.currentTime - source.currentTime) > PLAY_SYNC_DRIFT_SECONDS) {
+        alignTo(source, target);
+      }
+      target.playbackRate = selectedPlaybackRate;
+      if (target.paused) target.play().catch(() => {});
+    });
+    listen(source, "pause", () => {
+      if (syncEnabled() && !target.paused && !source.ended) target.pause();
+    });
+  }
+
+  const maintainSync = () => {
+    if (syncEnabled() && !master.paused && !follower.paused) {
+      const drift = follower.currentTime - master.currentTime;
+      if (Math.abs(drift) > HARD_SYNC_DRIFT_SECONDS) {
+        if (!internalSeeks.has(follower)) setTime(follower, master.currentTime);
+        follower.playbackRate = selectedPlaybackRate;
+      } else {
+        const correction = Math.max(-0.04, Math.min(0.04, drift * 0.2));
+        follower.playbackRate = selectedPlaybackRate * (1 - correction);
+        master.playbackRate = selectedPlaybackRate;
+      }
+    } else {
+      videos.forEach((video) => {
+        video.playbackRate = selectedPlaybackRate;
+      });
+    }
+    animationFrame = requestAnimationFrame(maintainSync);
+  };
+  animationFrame = requestAnimationFrame(maintainSync);
+
+  comparisonSyncCleanup = () => {
+    cancelAnimationFrame(animationFrame);
+    listeners.forEach((remove) => remove());
+  };
+}
+
+function openComparison(task) {
+  if (!task) return;
+  if (comparisonSyncCleanup) {
+    comparisonSyncCleanup();
+    comparisonSyncCleanup = null;
+  }
+  document.querySelector(".compare-backdrop")?.remove();
+  state.compare = task;
+  document.querySelector(".shell")?.insertAdjacentHTML("beforeend", compareDialog());
+  setupComparisonSync();
+}
+
+function closeComparison() {
+  if (comparisonSyncCleanup) {
+    comparisonSyncCleanup();
+    comparisonSyncCleanup = null;
+  }
+  document.querySelectorAll("[data-compare-video]").forEach((video) => video.pause());
+  document.querySelector(".compare-backdrop")?.remove();
+  state.compare = null;
+  pollJobs();
+}
+
+function adjustPlaybackRate(change) {
+  const videos = [...document.querySelectorAll("[data-playback-video]")];
+  if (!videos.length) return;
+  selectedPlaybackRate = Math.min(3, Math.max(0.25, selectedPlaybackRate + change));
+  videos.forEach((video) => {
+    video.defaultPlaybackRate = selectedPlaybackRate;
+    video.playbackRate = selectedPlaybackRate;
+  });
+  const output = document.querySelector("#playback-rate");
+  if (output) output.textContent = `${Number(selectedPlaybackRate.toFixed(2))}×`;
+}
+
+app.addEventListener("click", async (event) => {
+  const viewButton = event.target.closest("[data-view]");
+  if (viewButton) {
+    if (state.view === "encode") readSettings();
+    state.view = viewButton.dataset.view;
+    render();
+    return;
+  }
+
+  const recipe = event.target.closest("[data-recipe]");
+  if (recipe) {
+    readSettings();
+    state.settings.crf = Number(recipe.dataset.crf);
+    state.settings.preset = recipe.dataset.preset;
+    render();
+    return;
+  }
+
+  const folderButton = event.target.closest("[data-folder]");
+  if (folderButton) {
+    await openFolderDialog(folderButton.dataset.folder);
+    return;
+  }
+
+  const actionButton = event.target.closest("[data-action]");
+  if (!actionButton) return;
+  const action = actionButton.dataset.action;
+  if (action === "open-root-dialog") {
+    state.rootInput = state.health?.root || state.rootInput;
+    state.rootDialog = true;
+    render();
+    setTimeout(() => document.querySelector("[data-root-input]")?.focus(), 0);
+  }
+  if (action === "close-root-dialog" && event.target === actionButton) {
+    state.rootDialog = false;
+    render();
+  }
+  if (action === "set-root") await setRootFromInput();
+  if (action === "pick-root") await pickRoot();
+  if (action === "open-folder") await openFolderDialog();
+  if (action === "close-folder" && event.target === actionButton) {
+    state.folderDialog = false;
+    render();
+  }
+  if (action === "choose-current") {
+    state.chosenFolder = state.folder.path;
+    await scan();
+  }
+  if (action === "scan") await scan();
+  if (action === "set-layout") {
+    state.libraryLayout = actionButton.dataset.layout;
+    saveLibraryPreferences();
+    render();
+  }
+  if (action === "sort-library") {
+    const field = actionButton.dataset.sort;
+    if (state.sort === field) {
+      state.sortDirection = state.sortDirection === "asc" ? "desc" : "asc";
+    } else {
+      state.sort = field;
+      state.sortDirection = field === "name" ? "asc" : "desc";
+    }
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    saveLibraryPreferences();
+    render();
+  }
+  if (action === "load-more-videos") loadMoreLibraryVideos();
+  if (action === "select-video") {
+    const path = actionButton.dataset.path;
+    actionButton.checked ? state.selected.add(path) : state.selected.delete(path);
+    updateSelectionUI();
+  }
+  if (action === "toggle-video") {
+    if (event.target.closest(".card-check")) return;
+    const path = actionButton.dataset.path;
+    state.selected.has(path) ? state.selected.delete(path) : state.selected.add(path);
+    updateSelectionUI();
+  }
+  if (action === "select-all") {
+    const visible = sortedVideos();
+    if (actionButton.checked) visible.forEach((video) => state.selected.add(video.path));
+    else visible.forEach((video) => state.selected.delete(video.path));
+    updateSelectionUI();
+  }
+  if (action === "preview") {
+    const video = state.videos.find((item) => item.path === actionButton.dataset.path);
+    selectedPlaybackRate = 1;
+    openComparison({
+      ...video,
+      id: "preview",
+      jobId: "",
+      inputPath: video.path,
+      outputPath: video.path,
+      inputBytes: video.size,
+      outputBytes: video.size,
+      savedBytes: 0,
+      savedPercent: 0,
+      originalDeleted: true,
+    });
+  }
+  if (action === "start-job") await startJob();
+  if (action === "compare") {
+    selectedPlaybackRate = 1;
+    openComparison(findReview(actionButton.dataset.job, actionButton.dataset.task));
+  }
+  if (action === "close-compare") {
+    closeComparison();
+  }
+  if (action === "sync-play") {
+    const videos = [...document.querySelectorAll("[data-compare-video]")];
+    if (videos.some((video) => video.paused)) {
+      const time = videos[0].currentTime;
+      const playback = videos.map((video) => {
+        video.currentTime = time;
+        return video.play();
+      });
+      Promise.allSettled(playback);
+      actionButton.innerHTML = "Ⅱ Pause together";
+    } else {
+      videos.forEach((video) => video.pause());
+      actionButton.innerHTML = `${icons.play} Play together`;
+    }
+  }
+  if (action === "playback-slower") adjustPlaybackRate(-0.25);
+  if (action === "playback-faster") adjustPlaybackRate(0.25);
+  if (action === "keep-both") {
+    try {
+      await api("/api/reviews/keep-both", {
+        method: "POST",
+        body: JSON.stringify({
+          jobId: actionButton.dataset.job,
+          taskId: actionButton.dataset.task,
+        }),
+      });
+      state.compare = null;
+      await loadJobs(false);
+      toast("Review complete; both versions kept");
+      render();
+      pollJobs();
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
+  if (action === "reject-compressed") {
+    const confirmed = window.confirm(
+      "Reject this result and permanently delete only the compressed copy? The original will be kept.",
+    );
+    if (!confirmed) return;
+    try {
+      await api("/api/reviews/reject", {
+        method: "POST",
+        body: JSON.stringify({
+          jobId: actionButton.dataset.job,
+          taskId: actionButton.dataset.task,
+          confirm: true,
+        }),
+      });
+      state.compare = null;
+      await loadJobs(false);
+      toast("Compressed copy deleted; original kept");
+      render();
+      pollJobs();
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
+  if (action === "delete-original") {
+    const confirmed = window.confirm(
+      "Delete the original video permanently? The compressed output will remain, but this cannot be undone.",
+    );
+    if (!confirmed) return;
+    try {
+      await api("/api/reviews/delete-original", {
+        method: "POST",
+        body: JSON.stringify({
+          jobId: actionButton.dataset.job,
+          taskId: actionButton.dataset.task,
+          confirm: true,
+        }),
+      });
+      toast("Original removed; compressed version kept");
+      await loadJobs(false);
+      state.compare = null;
+      render();
+      pollJobs();
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
+});
+
+app.addEventListener("change", (event) => {
+  if (event.target.id === "sync-seek") {
+    const videos = [...document.querySelectorAll("[data-compare-video]")];
+    videos.forEach((video) => {
+      video.playbackRate = selectedPlaybackRate;
+    });
+    if (event.target.checked && videos.length === 2) {
+      videos[1].currentTime = videos[0].currentTime;
+      if (!videos[0].paused) videos[1].play().catch(() => {});
+    }
+  }
+  if (event.target.id === "videoEncoder") {
+    readSettings();
+    state.settings.videoEncoder = event.target.value;
+    render();
+  }
+  if (event.target.id === "recursive") {
+    state.recursive = event.target.checked;
+    scan();
+  }
+  if (event.target.id === "sort") {
+    state.sort = event.target.value;
+    state.sortDirection = state.sort === "name" ? "asc" : "desc";
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    saveLibraryPreferences();
+    render();
+  }
+  if (event.target.name === "mode") {
+    readSettings();
+    state.settings.mode = event.target.value;
+    if (state.settings.mode === "sequential") state.settings.parallelism = 1;
+    else if (state.settings.parallelism < 2) state.settings.parallelism = 2;
+    render();
+  }
+});
+
+app.addEventListener("input", (event) => {
+  if (event.target.matches("[data-root-input]")) {
+    state.rootInput = event.target.value;
+  }
+  if (event.target.id === "search") {
+    state.search = event.target.value;
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    const position = event.target.selectionStart;
+    render();
+    const input = document.querySelector("#search");
+    input.focus();
+    input.setSelectionRange(position, position);
+  }
+  if (event.target.id === "crf") {
+    state.settings.crf = Number(event.target.value);
+    document.querySelector("#crf-output").textContent = event.target.value;
+  }
+});
+
+app.addEventListener("keydown", (event) => {
+  if (event.target.matches("[data-root-input]") && event.key === "Enter") {
+    event.preventDefault();
+    setRootFromInput();
+  }
+});
+
+async function init() {
+  render();
+  try {
+    const health = await api("/api/health");
+    state.health = health;
+    restoreLibraryPreferences(health);
+    if (!health.encoders?.some((encoder) => encoder.id === state.settings.videoEncoder)) {
+      state.settings.videoEncoder = health.encoders?.[0]?.id || "libx264";
+    }
+    state.rootInput = health.root || state.rootInput;
+
+    const jobsPromise = api("/api/jobs");
+    let folder = state.folder;
+    if (health.rootSelected) {
+      try {
+        folder = await api(`/api/folders?path=${encodeURIComponent(state.chosenFolder)}`);
+      } catch {
+        state.chosenFolder = ".";
+        folder = await api("/api/folders?path=.");
+        saveLibraryPreferences();
+        toast("The previous folder is unavailable; showing the media root", "bad");
+      }
+    }
+    const jobs = await jobsPromise;
+    state.folder = folder;
+    state.jobs = jobs.jobs;
+    const restoredFromCache = health.rootSelected && restoreLibraryCache(health);
+    render();
+    pollJobs();
+    if (health.rootSelected && !restoredFromCache) {
+      await scan();
+    }
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+init();

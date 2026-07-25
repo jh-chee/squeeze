@@ -1,0 +1,261 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Folder struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type Video struct {
+	Path           string    `json:"path"`
+	Name           string    `json:"name"`
+	Directory      string    `json:"directory"`
+	Size           int64     `json:"size"`
+	Duration       float64   `json:"duration"`
+	BytesPerSecond float64   `json:"bytesPerSecond"`
+	Width          int       `json:"width"`
+	Height         int       `json:"height"`
+	Codec          string    `json:"codec"`
+	Bitrate        int64     `json:"bitrate"`
+	FPS            float64   `json:"fps"`
+	ModifiedAt     time.Time `json:"modifiedAt"`
+}
+
+type ScanResult struct {
+	Path     string   `json:"path"`
+	Videos   []Video  `json:"videos"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+var videoExtensions = map[string]struct{}{
+	".3g2": {}, ".3gp": {}, ".asf": {}, ".avi": {}, ".divx": {}, ".f4v": {},
+	".flv": {}, ".m2ts": {}, ".m4v": {}, ".mkv": {}, ".mov": {}, ".mp4": {},
+	".mpe": {}, ".mpeg": {}, ".mpg": {}, ".mts": {}, ".mxf": {}, ".ogv": {},
+	".rm": {}, ".rmvb": {}, ".ts": {}, ".vob": {}, ".webm": {}, ".wmv": {},
+}
+
+func isVideoCandidate(path string) bool {
+	_, ok := videoExtensions[strings.ToLower(filepath.Ext(path))]
+	return ok
+}
+
+type ffprobeOutput struct {
+	Streams []struct {
+		CodecName    string `json:"codec_name"`
+		Width        int    `json:"width"`
+		Height       int    `json:"height"`
+		AvgFrameRate string `json:"avg_frame_rate"`
+	} `json:"streams"`
+	Format struct {
+		Duration string `json:"duration"`
+		Size     string `json:"size"`
+		Bitrate  string `json:"bit_rate"`
+	} `json:"format"`
+}
+
+func probeVideo(ctx context.Context, abs, relative string, info os.FileInfo) (Video, error) {
+	cmd := exec.CommandContext(
+		ctx,
+		"ffprobe",
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name,width,height,avg_frame_rate:format=duration,size,bit_rate",
+		"-of", "json",
+		abs,
+	)
+	output, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return Video{}, fmt.Errorf("ffprobe: %s", strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return Video{}, fmt.Errorf("ffprobe: %w", err)
+	}
+	var data ffprobeOutput
+	if err := json.Unmarshal(output, &data); err != nil {
+		return Video{}, fmt.Errorf("decode ffprobe output: %w", err)
+	}
+	if len(data.Streams) == 0 {
+		return Video{}, errors.New("no video stream")
+	}
+
+	duration, _ := strconv.ParseFloat(data.Format.Duration, 64)
+	size := info.Size()
+	if parsed, err := strconv.ParseInt(data.Format.Size, 10, 64); err == nil && parsed > 0 {
+		size = parsed
+	}
+	bitrate, _ := strconv.ParseInt(data.Format.Bitrate, 10, 64)
+	stream := data.Streams[0]
+	fps := parseRatio(stream.AvgFrameRate)
+	density := float64(0)
+	if duration > 0 {
+		density = float64(size) / duration
+	}
+	return Video{
+		Path:           filepath.ToSlash(relative),
+		Name:           filepath.Base(relative),
+		Directory:      filepath.ToSlash(filepath.Dir(relative)),
+		Size:           size,
+		Duration:       duration,
+		BytesPerSecond: density,
+		Width:          stream.Width,
+		Height:         stream.Height,
+		Codec:          stream.CodecName,
+		Bitrate:        bitrate,
+		FPS:            fps,
+		ModifiedAt:     info.ModTime(),
+	}, nil
+}
+
+func parseRatio(raw string) float64 {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 {
+		value, _ := strconv.ParseFloat(raw, 64)
+		return value
+	}
+	numerator, _ := strconv.ParseFloat(parts[0], 64)
+	denominator, _ := strconv.ParseFloat(parts[1], 64)
+	if denominator == 0 {
+		return 0
+	}
+	return math.Round((numerator/denominator)*100) / 100
+}
+
+func (s *Server) listFolders(relative string) ([]Folder, string, error) {
+	abs, clean, err := s.fs.resolve(relative)
+	if err != nil {
+		return nil, "", err
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return nil, "", err
+	}
+	folders := make([]Folder, 0)
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
+			path := filepath.Join(clean, entry.Name())
+			folders = append(folders, Folder{Name: entry.Name(), Path: filepath.ToSlash(path)})
+		}
+	}
+	sort.Slice(folders, func(i, j int) bool {
+		return strings.ToLower(folders[i].Name) < strings.ToLower(folders[j].Name)
+	})
+	return folders, clean, nil
+}
+
+func (s *Server) scan(ctx context.Context, relative string, recursive bool) (ScanResult, error) {
+	abs, clean, err := s.fs.resolve(relative)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	if !info.IsDir() {
+		return ScanResult{}, errors.New("scan path is not a directory")
+	}
+
+	type candidate struct {
+		abs      string
+		relative string
+		info     os.FileInfo
+	}
+	candidates := make([]candidate, 0)
+	walkErr := filepath.WalkDir(abs, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.IsDir() {
+			if path != abs && !recursive {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() || !isVideoCandidate(path) {
+			return nil
+		}
+		entryInfo, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(s.fs.root, path)
+		if err != nil {
+			return err
+		}
+		candidates = append(candidates, candidate{abs: path, relative: rel, info: entryInfo})
+		return nil
+	})
+	if walkErr != nil {
+		return ScanResult{}, walkErr
+	}
+
+	result := ScanResult{Path: clean, Videos: make([]Video, 0, len(candidates))}
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		work     = make(chan candidate)
+		workers  = 4
+		warnings []string
+	)
+	if len(candidates) < workers {
+		workers = len(candidates)
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range work {
+				probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				video, probeErr := probeVideo(probeCtx, item.abs, item.relative, item.info)
+				cancel()
+				mu.Lock()
+				if probeErr != nil {
+					warnings = append(warnings, fmt.Sprintf("%s: %v", filepath.ToSlash(item.relative), probeErr))
+				} else {
+					result.Videos = append(result.Videos, video)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, item := range candidates {
+		select {
+		case work <- item:
+		case <-ctx.Done():
+			close(work)
+			wg.Wait()
+			return ScanResult{}, ctx.Err()
+		}
+	}
+	close(work)
+	wg.Wait()
+	sort.Slice(result.Videos, func(i, j int) bool {
+		return strings.ToLower(result.Videos[i].Path) < strings.ToLower(result.Videos[j].Path)
+	})
+	sort.Strings(warnings)
+	result.Warnings = warnings
+	return result, nil
+}

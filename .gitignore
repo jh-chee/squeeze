@@ -1,0 +1,29 @@
+# Compiled application and cross-platform release artifacts
+/bin/
+/dist/
+
+# Local runtime state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+/.squeeze/
+
+# Node dependencies and tool caches
+node_modules/
+.npm/
+.cache/
+
+# Test and coverage output
+coverage/
+*.cover
+*.prof
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
