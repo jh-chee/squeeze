@@ -18,6 +18,7 @@ import (
 func main() {
 	var (
 		root        = flag.String("root", "", "optional media root; omit to choose it from the UI")
+		dataDir     = flag.String("data-dir", "", "directory for the persistent library database")
 		addr        = flag.String("addr", "127.0.0.1:8787", "HTTP listen address")
 		openBrowser = flag.Bool("open", true, "open the web interface in the default browser")
 	)
@@ -39,10 +40,11 @@ func main() {
 		}
 	}
 
-	server, err := app.New(absRoot)
+	server, err := app.NewWithOptions(absRoot, app.Options{DataDir: *dataDir})
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer server.Close()
 
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -50,10 +52,11 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	url := browserURL(*addr)
-	if absRoot == "" {
+	activeRoot := server.Root()
+	if activeRoot == "" {
 		fmt.Printf("Squeeze is ready at %s — choose a media folder in the browser.\n", url)
 	} else {
-		fmt.Printf("Squeeze is serving %s at %s\n", absRoot, url)
+		fmt.Printf("Squeeze is serving %s at %s\n", activeRoot, url)
 	}
 	if *openBrowser {
 		go func() {

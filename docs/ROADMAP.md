@@ -17,11 +17,29 @@ recoverable jobs, and safe cleanup.
 
 ## R1 — Persistent library and recent folders
 
+**Status:** Core persistence implemented.
+
 ### Goal
 
 Replace browser-session scan caching and process-local history with a durable
 SQLite index. Restarting Squeeze should restore known folders and media
 metadata without re-running FFprobe for unchanged files.
+
+Implemented:
+
+- numbered SQLite schema migrations using a static, pure-Go driver
+- persistent folders, scan runs, media metadata, probe failures, and presence
+- recent-folder dropdown with counts, total size, scan scope, and missing state
+- automatic reopening of the most recent accessible folder after restart
+- incremental scans that reuse metadata by path, size, and modification time
+- `-data-dir` override for portable installations and isolated tests
+- cold/warm/changed-file integration coverage
+
+Still planned as R1 polish:
+
+- pin, remove, clear-history, and locate-missing controls
+- explicit index rebuild and richer permission/corruption recovery feedback
+- optional filesystem watching after the explicit rescan workflow is proven
 
 ### Recent-folder experience
 
@@ -94,6 +112,9 @@ portable deployments.
 
 ## R2 — Advanced filters and bulk selection
 
+**Status:** Core filters, SQLite presets, and full-result bulk selection
+implemented.
+
 ### Goal
 
 Let users turn a large indexed library into a precise compression batch without
@@ -128,6 +149,9 @@ selecting files one by one.
 - Saved filters survive restart and schema migrations.
 
 ## R3 — Sample-based compression estimates
+
+**Status:** Implemented with source/settings fingerprint caching, three-point
+sampling, confidence ranges, runtime projection, and temporary-file cleanup.
 
 ### Goal
 
@@ -172,6 +196,10 @@ Optional follow-up:
 
 ## R4 — Recoverable queue controls
 
+**Status:** Implemented with transactional SQLite snapshots, restart
+interruption recovery, graceful shutdown, disk-space preflight, and live queue
+controls.
+
 ### Goal
 
 Make large batches controllable and safe across failures or process restarts.
@@ -211,32 +239,41 @@ Make large batches controllable and safe across failures or process restarts.
 - Retrying never overwrites an existing valid file.
 - Parallel jobs remain race-safe under cancellation and restart.
 
-## R5 — Recycle-bin deletion and undo
+## R5 — Recovery-folder deletion and undo
+
+**Status:** Implemented with a portable, same-filesystem Squeeze recovery
+folder, optional permanent deletion, bulk cleanup, and persistent Undo history.
 
 ### Goal
 
 Replace permanent deletion as the default with recoverable, platform-native
-trash behavior.
+cleanup behavior.
 
 ### Behavior
 
-- **Approve** moves the original to the recycle bin/trash.
-- **Reject** moves the compressed output to the recycle bin/trash.
+- **Approve** removes the original using the configured cleanup method.
+- **Reject** removes the compressed output using the configured cleanup method.
 - **Keep both** changes only review state.
 - Show the exact path and action in the confirmation dialog.
 - Record cleanup actions in review history.
-- Offer Undo when the platform supports reliable restoration.
-- Keep permanent deletion behind a separate advanced setting.
+- Offer Undo for files moved to the Squeeze recovery folder.
+- Allow explicit permanent deletion with a clear no-Undo warning.
+- Allow the recovery folder to be emptied only after all completed outputs have
+  been reviewed.
 
-Platform strategy:
+Implementation strategy:
 
-- Windows: Recycle Bin APIs or a narrowly scoped Windows helper
-- macOS: native Trash integration
-- Linux: FreeDesktop.org Trash specification
-- WSL: use the Windows Recycle Bin for `/mnt/<drive>` sources when possible;
-  clearly report when only Linux trash is available
+- Keep recoverable files under `.squeeze-trash/files` inside each configured
+  media root.
+- Use an atomic rename on the same filesystem, including Windows-mounted WSL
+  drives, so recycling a large video does not require copying it.
+- Hide the recovery directory from folder browsing and media scans.
+- Persist the original and recovery paths in SQLite and refuse restoration if
+  the destination is occupied.
+- The Squeeze recovery folder is separate from the operating system's native
+  Trash/Recycle Bin.
 
-Before moving either version to trash:
+Before removing either version:
 
 1. Revalidate both paths inside the configured root.
 2. Confirm that the version being kept exists and is non-empty.
@@ -247,8 +284,8 @@ Before moving either version to trash:
 
 - Approve and Reject preserve the intended surviving version.
 - The default cleanup path is recoverable on supported platforms.
-- Unsupported trash behavior fails safely instead of silently falling back to
-  permanent deletion.
+- Recovery-folder setup or restoration failures stop safely without falling back
+  to permanent deletion.
 - Review history records what moved, when, and whether restoration is possible.
 
 ## Delivery order
@@ -260,7 +297,7 @@ Before moving either version to trash:
 5. R3 sampling engine and estimate UI
 6. R4 persistent jobs and restart reconciliation
 7. R4 pause/cancel/retry/reorder controls
-8. R5 cross-platform trash abstraction
+8. R5 cross-platform recovery abstraction
 9. R5 review integration, history, and undo
 
 ## Cross-cutting work

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +50,20 @@ func TestBuildOutputPath(t *testing.T) {
 	got := buildOutputPath("nested/archive.family.v1.mov", "_small", "mp4")
 	if got != "nested/archive.family.v1_small.mp4" {
 		t.Fatalf("unexpected output path: %q", got)
+	}
+}
+
+func TestEstimateSamplePlan(t *testing.T) {
+	starts, sampleDuration := estimateSamplePlan(100)
+	if len(starts) != 3 || sampleDuration != 4 {
+		t.Fatalf("unexpected long-video sample plan: starts=%v duration=%v", starts, sampleDuration)
+	}
+	if starts[0] < 0 || starts[2]+sampleDuration > 100 {
+		t.Fatalf("sample plan exceeded the media duration: %v", starts)
+	}
+	starts, sampleDuration = estimateSamplePlan(2)
+	if len(starts) != 1 || starts[0] != 0 || sampleDuration != 2 {
+		t.Fatalf("unexpected short-video sample plan: starts=%v duration=%v", starts, sampleDuration)
 	}
 }
 
@@ -141,10 +156,12 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 		t.Skip("ffprobe not installed")
 	}
 
-	unconfigured, err := New("")
+	dataDir := t.TempDir()
+	unconfigured, err := NewWithOptions("", Options{DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer unconfigured.Close()
 	var initialHealth struct {
 		RootSelected bool                `json:"rootSelected"`
 		Encoders     []EncoderCapability `json:"encoders"`
@@ -225,20 +242,112 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	if scan.Videos[0].Width != 320 || scan.Videos[0].Duration <= 0 {
 		t.Fatalf("unexpected probe metadata: %#v", scan.Videos[0])
 	}
+	if scan.Probed != 3 || scan.Reused != 0 {
+		t.Fatalf("unexpected cold scan stats: %#v", scan)
+	}
+	for _, video := range scan.Videos {
+		if video.IndexStatus != "new" {
+			t.Fatalf("cold scan video was not marked new: %#v", video)
+		}
+	}
+
+	var warmScan ScanResult
+	postJSON(t, handler, "/api/scan", map[string]any{
+		"path": ".", "recursive": true,
+	}, http.StatusOK, &warmScan)
+	if warmScan.Probed != 0 || warmScan.Reused != 3 {
+		t.Fatalf("unchanged videos were not reused from the index: %#v", warmScan)
+	}
+	for _, video := range warmScan.Videos {
+		if video.IndexStatus != "unchanged" {
+			t.Fatalf("warm scan video was not marked unchanged: %#v", video)
+		}
+	}
+
+	changedTime := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(input, changedTime, changedTime); err != nil {
+		t.Fatal(err)
+	}
+	var changedScan ScanResult
+	postJSON(t, handler, "/api/scan", map[string]any{
+		"path": ".", "recursive": true,
+	}, http.StatusOK, &changedScan)
+	if changedScan.Probed != 1 || changedScan.Reused != 2 {
+		t.Fatalf("changed file was not selectively re-probed: %#v", changedScan)
+	}
+	changedCount := 0
+	for _, video := range changedScan.Videos {
+		if video.IndexStatus == "changed" {
+			changedCount++
+		}
+	}
+	if changedCount != 1 {
+		t.Fatalf("expected one changed index status, got %#v", changedScan.Videos)
+	}
+	var nestedScan ScanResult
+	postJSON(t, handler, "/api/scan", map[string]any{
+		"path": "nested", "recursive": false,
+	}, http.StatusOK, &nestedScan)
+	if nestedScan.Probed != 0 || nestedScan.Reused != 2 {
+		t.Fatalf("nested scan did not reuse indexed metadata: %#v", nestedScan)
+	}
+	var scannedHealth struct {
+		ScanPath  string `json:"scanPath"`
+		Recursive bool   `json:"recursive"`
+	}
+	getJSON(t, handler, "/api/health", &scannedHealth)
+	if scannedHealth.ScanPath != "nested" || scannedHealth.Recursive {
+		t.Fatalf("health did not reflect the latest scan settings: %#v", scannedHealth)
+	}
+	var indexedFolders struct {
+		Folders []RecentFolder `json:"folders"`
+	}
+	getJSON(t, handler, "/api/recent-folders", &indexedFolders)
+	if len(indexedFolders.Folders) != 1 ||
+		indexedFolders.Folders[0].VideoCount != 3 ||
+		indexedFolders.Folders[0].LastScannedAt == nil {
+		t.Fatalf("indexed folder summary was not persisted: %#v", indexedFolders.Folders)
+	}
+
+	settings := CompressionSettings{
+		CRF:          30,
+		VideoEncoder: "libx264",
+		Preset:       "ultrafast",
+		Audio:        "aac",
+		AudioBitrate: 96,
+		Container:    "mp4",
+		Postfix:      "_squeezed",
+		Mode:         "parallel",
+		Parallelism:  2,
+	}
+	var estimate CompressionEstimate
+	postJSON(t, handler, "/api/estimates", EstimateRequest{
+		Path: "nested/sample.mp4", Settings: settings,
+	}, http.StatusOK, &estimate)
+	if estimate.Cached || estimate.ProjectedBytes <= 0 || estimate.SampleCount == 0 ||
+		estimate.TotalSampleSeconds <= 0 || estimate.EncodingSpeed <= 0 {
+		t.Fatalf("unexpected compression estimate: %#v", estimate)
+	}
+	var cachedEstimate CompressionEstimate
+	postJSON(t, handler, "/api/estimates", EstimateRequest{
+		Path: "nested/sample.mp4", Settings: settings,
+	}, http.StatusOK, &cachedEstimate)
+	if !cachedEstimate.Cached || cachedEstimate.ProjectedBytes != estimate.ProjectedBytes {
+		t.Fatalf("estimate cache was not reused: first=%#v cached=%#v", estimate, cachedEstimate)
+	}
+	changedSettings := settings
+	changedSettings.CRF = 31
+	var refreshedEstimate CompressionEstimate
+	postJSON(t, handler, "/api/estimates", EstimateRequest{
+		Path: "nested/sample.mp4", Settings: changedSettings,
+	}, http.StatusOK, &refreshedEstimate)
+	if refreshedEstimate.Cached {
+		t.Fatal("changing compression settings unexpectedly reused a cached estimate")
+	}
 
 	request := JobRequest{
-		Paths: []string{"nested/sample.mp4", "nested/deeper/sample-two.mkv", "nested/sample-three.mp4"},
-		Settings: CompressionSettings{
-			CRF:          30,
-			VideoEncoder: "libx264",
-			Preset:       "ultrafast",
-			Audio:        "aac",
-			AudioBitrate: 96,
-			Container:    "mp4",
-			Postfix:      "_squeezed",
-			Mode:         "parallel",
-			Parallelism:  2,
-		},
+		Paths:    []string{"nested/sample.mp4", "nested/deeper/sample-two.mkv", "nested/sample-three.mp4"},
+		Settings: settings,
 	}
 	var accepted Job
 	postJSON(t, handler, "/api/jobs", request, http.StatusAccepted, &accepted)
@@ -258,6 +367,7 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	if finished.Status != "completed" {
 		t.Fatalf("job did not complete successfully: %#v", finished)
 	}
+	deleteJSON(t, handler, "/api/recovery", http.StatusBadRequest)
 	task := finished.Tasks[0]
 	for _, completed := range finished.Tasks {
 		if completed.Progress != 1 || completed.OutputBytes == 0 {
@@ -280,7 +390,7 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	postJSON(t, handler, "/api/reviews/reject", map[string]any{
 		"jobId": accepted.ID, "taskId": rejectedTask.ID, "confirm": true,
 	}, http.StatusOK, &rejected)
-	if !rejected.Rejected {
+	if !rejected.Rejected || !rejected.UndoAvailable || rejected.TrashRecordID == 0 {
 		t.Fatal("compressed output was not marked rejected")
 	}
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rejectedTask.OutputPath))); !os.IsNotExist(err) {
@@ -292,6 +402,19 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	if rejected.ReviewDecision != "rejected" || rejected.ReviewedAt == nil {
 		t.Fatalf("rejection decision was not recorded: %#v", rejected)
 	}
+	var undoneReject Task
+	postJSON(t, handler, "/api/reviews/undo", map[string]any{
+		"jobId": accepted.ID, "taskId": rejectedTask.ID,
+	}, http.StatusOK, &undoneReject)
+	if undoneReject.Rejected || undoneReject.ReviewDecision != "" || undoneReject.UndoAvailable {
+		t.Fatalf("rejected output undo did not reset review state: %#v", undoneReject)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rejectedTask.OutputPath))); err != nil {
+		t.Fatalf("undo did not restore the compressed output: %v", err)
+	}
+	postJSON(t, handler, "/api/reviews/reject", map[string]any{
+		"jobId": accepted.ID, "taskId": rejectedTask.ID, "confirm": true,
+	}, http.StatusOK, &rejected)
 
 	keptTask := finished.Tasks[2]
 	var kept Task
@@ -312,7 +435,7 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	postJSON(t, handler, "/api/reviews/delete-original", map[string]any{
 		"jobId": accepted.ID, "taskId": task.ID, "confirm": true,
 	}, http.StatusOK, &deleted)
-	if !deleted.OriginalDeleted {
+	if !deleted.OriginalDeleted || !deleted.UndoAvailable || deleted.TrashRecordID == 0 {
 		t.Fatal("original was not marked deleted")
 	}
 	if deleted.ReviewDecision != "approved" || deleted.ReviewedAt == nil {
@@ -324,12 +447,48 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(task.OutputPath))); err != nil {
 		t.Fatalf("compressed output was removed: %v", err)
 	}
+	var undoneApproval Task
+	postJSON(t, handler, "/api/reviews/undo", map[string]any{
+		"jobId": accepted.ID, "taskId": task.ID,
+	}, http.StatusOK, &undoneApproval)
+	if undoneApproval.OriginalDeleted || undoneApproval.ReviewDecision != "" || undoneApproval.UndoAvailable {
+		t.Fatalf("approved-original undo did not reset review state: %#v", undoneApproval)
+	}
+	if _, err := os.Stat(input); err != nil {
+		t.Fatalf("undo did not restore the original: %v", err)
+	}
+	postJSON(t, handler, "/api/reviews/delete-original", map[string]any{
+		"jobId": accepted.ID, "taskId": task.ID, "confirm": true,
+	}, http.StatusOK, &deleted)
 
 	var reviewed Job
 	getJSON(t, handler, "/api/jobs/"+accepted.ID, &reviewed)
 	for _, reviewedTask := range reviewed.Tasks {
 		if reviewedTask.ReviewDecision == "" || reviewedTask.ReviewedAt == nil {
 			t.Fatalf("task remained pending after review: %#v", reviewedTask)
+		}
+	}
+	var cleanupState struct {
+		Mode     string         `json:"mode"`
+		Recovery RecoveryStatus `json:"recovery"`
+	}
+	getJSON(t, handler, "/api/settings/cleanup", &cleanupState)
+	if cleanupState.Mode != cleanupModeRecovery || cleanupState.Recovery.Count != 2 {
+		t.Fatalf("unexpected recovery state: %#v", cleanupState)
+	}
+	var cleanupResult RecoveryCleanupResult
+	deleteJSONResponse(t, handler, "/api/recovery", http.StatusOK, &cleanupResult)
+	if cleanupResult.Removed != 2 || cleanupResult.FreedBytes <= 0 {
+		t.Fatalf("recovery folder was not cleaned: %#v", cleanupResult)
+	}
+	getJSON(t, handler, "/api/jobs/"+accepted.ID, &reviewed)
+	for _, reviewedTask := range reviewed.Tasks {
+		if reviewedTask.UndoAvailable {
+			t.Fatalf("cleaned recovery item still offered undo: %#v", reviewedTask)
+		}
+		if reviewedTask.ReviewDecision != "kept_both" &&
+			reviewedTask.CleanupMode != "recovery_purged" {
+			t.Fatalf("cleaned review action was not marked permanent: %#v", reviewedTask)
 		}
 	}
 
@@ -359,6 +518,187 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	}
 	if hevcJob.Status != "completed" || len(hevcJob.Tasks) != 1 || hevcJob.Tasks[0].OutputBytes == 0 {
 		t.Fatalf("H.265 job did not complete successfully: %#v", hevcJob)
+	}
+	var permanentSettings CleanupSettings
+	putJSON(t, handler, "/api/settings/cleanup", CleanupSettings{
+		Mode: cleanupModePermanent,
+	}, http.StatusOK, &permanentSettings)
+	if permanentSettings.Mode != cleanupModePermanent {
+		t.Fatalf("cleanup mode was not updated: %#v", permanentSettings)
+	}
+	postJSON(t, handler, "/api/reviews/reject", map[string]any{
+		"jobId": hevcJob.ID, "taskId": hevcJob.Tasks[0].ID,
+		"cleanupMode": cleanupModeRecovery, "confirm": true,
+	}, http.StatusBadRequest, nil)
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(hevcJob.Tasks[0].OutputPath))); err != nil {
+		t.Fatalf("cleanup-mode mismatch removed the output: %v", err)
+	}
+	var permanentlyRejected Task
+	postJSON(t, handler, "/api/reviews/reject", map[string]any{
+		"jobId": hevcJob.ID, "taskId": hevcJob.Tasks[0].ID,
+		"cleanupMode": cleanupModePermanent, "confirm": true,
+	}, http.StatusOK, &permanentlyRejected)
+	if !permanentlyRejected.Rejected || permanentlyRejected.UndoAvailable ||
+		permanentlyRejected.CleanupMode != cleanupModePermanent {
+		t.Fatalf("permanent rejection was not recorded correctly: %#v", permanentlyRejected)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(hevcJob.Tasks[0].OutputPath))); !os.IsNotExist(err) {
+		t.Fatalf("permanently rejected output still exists: %v", err)
+	}
+
+	if err := unconfigured.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewWithOptions(root, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	var persistedJobs struct {
+		Jobs []Job `json:"jobs"`
+	}
+	getJSON(t, restarted.Routes(), "/api/jobs", &persistedJobs)
+	if len(persistedJobs.Jobs) != 2 {
+		t.Fatalf("jobs did not survive restart: %#v", persistedJobs.Jobs)
+	}
+	getJSON(t, restarted.Routes(), "/api/settings/cleanup", &cleanupState)
+	if cleanupState.Mode != cleanupModePermanent {
+		t.Fatalf("cleanup mode did not survive restart: %#v", cleanupState)
+	}
+	foundReviewed := false
+	for _, persisted := range persistedJobs.Jobs {
+		for _, task := range persisted.Tasks {
+			foundReviewed = foundReviewed || task.ReviewDecision != ""
+		}
+	}
+	if !foundReviewed {
+		t.Fatalf("review state did not survive restart: %#v", persistedJobs.Jobs)
+	}
+	deleteJSON(t, restarted.Routes(), "/api/jobs/"+hevcJob.ID, http.StatusOK)
+	getJSON(t, restarted.Routes(), "/api/jobs", &persistedJobs)
+	if len(persistedJobs.Jobs) != 1 {
+		t.Fatalf("cleared job remained in history: %#v", persistedJobs.Jobs)
+	}
+}
+
+func TestRecentFolderSurvivesRestart(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	first, err := NewWithOptions(root, Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := NewWithOptions("", Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if restarted.Root() != root {
+		t.Fatalf("restart restored %q, want %q", restarted.Root(), root)
+	}
+	var recent struct {
+		Folders []RecentFolder `json:"folders"`
+	}
+	getJSON(t, restarted.Routes(), "/api/recent-folders", &recent)
+	if len(recent.Folders) != 1 || recent.Folders[0].Path != root || !recent.Folders[0].Active {
+		t.Fatalf("unexpected recent folders: %#v", recent.Folders)
+	}
+}
+
+func TestSavedFiltersSurviveRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := openLibraryStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	saved, err := store.saveFilter(ctx, "Large 4K", json.RawMessage(`{"minSizeMB":1000,"resolution":"4k"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ID == 0 || saved.Name != "Large 4K" {
+		t.Fatalf("unexpected saved filter: %#v", saved)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := openLibraryStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	filters, err := restarted.savedFilters(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filters) != 1 || filters[0].Name != "Large 4K" ||
+		!strings.Contains(string(filters[0].Filters), `"minSizeMB":1000`) {
+		t.Fatalf("saved filter did not survive restart: %#v", filters)
+	}
+	if err := restarted.deleteFilter(ctx, filters[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	filters, err = restarted.savedFilters(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filters) != 0 {
+		t.Fatalf("deleted filter still exists: %#v", filters)
+	}
+}
+
+func TestRunningJobRecoversAsInterrupted(t *testing.T) {
+	root := t.TempDir()
+	store, err := openLibraryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if _, err := store.touchFolder(ctx, root, root); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(-time.Minute)
+	job := Job{
+		ID:        "recover-me",
+		Status:    "running",
+		CreatedAt: started,
+		Settings: CompressionSettings{
+			CRF: 23, VideoEncoder: "libx264", Preset: "medium",
+			Audio: "aac", AudioBitrate: 128, Container: "mp4",
+			Postfix: "_squeezed", Mode: "sequential", Parallelism: 1,
+		},
+		Tasks: []Task{{
+			ID: "task-one", InputPath: "input.mp4", OutputPath: "input_squeezed.mp4",
+			State: "running", StartedAt: &started,
+		}},
+	}
+	if err := store.saveJob(ctx, root, job); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := newSandbox(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newJobManager(fs, map[string]EncoderCapability{}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, ok := manager.get(job.ID)
+	if !ok || recovered.Status != "interrupted" || !recovered.Paused ||
+		len(recovered.Tasks) != 1 || recovered.Tasks[0].State != "interrupted" {
+		t.Fatalf("running job was not recovered safely: %#v", recovered)
 	}
 }
 
@@ -394,5 +734,56 @@ func getJSON(t *testing.T, handler http.Handler, path string, target any) {
 	}
 	if err := json.NewDecoder(response.Body).Decode(target); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func deleteJSON(t *testing.T, handler http.Handler, path string, expected int) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodDelete, path, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != expected {
+		var apiError map[string]any
+		_ = json.NewDecoder(response.Body).Decode(&apiError)
+		t.Fatalf("DELETE %s returned %d: %#v", path, response.Code, apiError)
+	}
+}
+
+func deleteJSONResponse(t *testing.T, handler http.Handler, path string, expected int, target any) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodDelete, path, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != expected {
+		var apiError map[string]any
+		_ = json.NewDecoder(response.Body).Decode(&apiError)
+		t.Fatalf("DELETE %s returned %d: %#v", path, response.Code, apiError)
+	}
+	if target != nil {
+		if err := json.NewDecoder(response.Body).Decode(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func putJSON(t *testing.T, handler http.Handler, path string, payload any, expected int, target any) {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != expected {
+		var apiError map[string]any
+		_ = json.NewDecoder(response.Body).Decode(&apiError)
+		t.Fatalf("PUT %s returned %d: %#v", path, response.Code, apiError)
+	}
+	if target != nil {
+		if err := json.NewDecoder(response.Body).Decode(target); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 var errPickerCancelled = errors.New("folder selection cancelled")
@@ -68,11 +70,22 @@ func (s *Server) configureRoot(selected string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.jobs != nil && len(s.jobs.list()) > 0 {
+	if s.jobs != nil && s.jobs.hasActive() {
 		return errRootLocked
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	recent, err := s.store.touchFolder(ctx, fs.root, selected)
+	cancel()
+	if err != nil {
+		return err
+	}
+	jobs, err := newJobManager(fs, s.encoderByID, s.store)
+	if err != nil {
+		return err
+	}
 	s.fs = fs
-	s.jobs = newJobManager(fs, s.encoderByID)
+	s.jobs = jobs
+	s.activeFolder = recent
 	return nil
 }
 

@@ -35,12 +35,16 @@ type Video struct {
 	Bitrate        int64     `json:"bitrate"`
 	FPS            float64   `json:"fps"`
 	ModifiedAt     time.Time `json:"modifiedAt"`
+	IndexStatus    string    `json:"indexStatus,omitempty"`
 }
 
 type ScanResult struct {
-	Path     string   `json:"path"`
-	Videos   []Video  `json:"videos"`
-	Warnings []string `json:"warnings,omitempty"`
+	Path       string   `json:"path"`
+	Videos     []Video  `json:"videos"`
+	Warnings   []string `json:"warnings,omitempty"`
+	Discovered int      `json:"discovered"`
+	Probed     int      `json:"probed"`
+	Reused     int      `json:"reused"`
 }
 
 var videoExtensions = map[string]struct{}{
@@ -148,7 +152,7 @@ func (s *Server) listFolders(relative string) ([]Folder, string, error) {
 	}
 	folders := make([]Folder, 0)
 	for _, entry := range entries {
-		if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
+		if entry.Name() != squeezeTrashDirectory && entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
 			path := filepath.Join(clean, entry.Name())
 			folders = append(folders, Folder{Name: entry.Name(), Path: filepath.ToSlash(path)})
 		}
@@ -160,6 +164,7 @@ func (s *Server) listFolders(relative string) ([]Folder, string, error) {
 }
 
 func (s *Server) scan(ctx context.Context, relative string, recursive bool) (ScanResult, error) {
+	startedAt := time.Now()
 	abs, clean, err := s.fs.resolve(relative)
 	if err != nil {
 		return ScanResult{}, err
@@ -189,6 +194,9 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 			return nil
 		}
 		if entry.IsDir() {
+			if path != abs && entry.Name() == squeezeTrashDirectory {
+				return filepath.SkipDir
+			}
 			if path != abs && !recursive {
 				return filepath.SkipDir
 			}
@@ -205,23 +213,51 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 		if err != nil {
 			return err
 		}
-		candidates = append(candidates, candidate{abs: path, relative: rel, info: entryInfo})
+		candidates = append(candidates, candidate{abs: path, relative: filepath.ToSlash(rel), info: entryInfo})
 		return nil
 	})
 	if walkErr != nil {
 		return ScanResult{}, walkErr
 	}
 
-	result := ScanResult{Path: clean, Videos: make([]Video, 0, len(candidates))}
+	index, err := s.store.mediaIndex(ctx, s.fs.root)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	result := ScanResult{
+		Path:       clean,
+		Videos:     make([]Video, 0, len(candidates)),
+		Discovered: len(candidates),
+	}
+	toProbe := make([]candidate, 0, len(candidates))
+	probeStatus := make(map[string]string, len(candidates))
+	for _, item := range candidates {
+		cached, ok := index[item.relative]
+		if ok && cached.Size == item.info.Size() && cached.ModifiedAt.UnixNano() == item.info.ModTime().UnixNano() {
+			cached.ModifiedAt = item.info.ModTime()
+			cached.IndexStatus = "unchanged"
+			result.Videos = append(result.Videos, cached)
+			result.Reused++
+		} else {
+			if ok {
+				probeStatus[item.relative] = "changed"
+			} else {
+				probeStatus[item.relative] = "new"
+			}
+			toProbe = append(toProbe, item)
+		}
+	}
+	result.Probed = len(toProbe)
 	var (
-		mu       sync.Mutex
-		wg       sync.WaitGroup
-		work     = make(chan candidate)
-		workers  = 4
-		warnings []string
+		mu          sync.Mutex
+		wg          sync.WaitGroup
+		work        = make(chan candidate)
+		workers     = 4
+		warnings    []string
+		probeErrors = make(map[string]string)
 	)
-	if len(candidates) < workers {
-		workers = len(candidates)
+	if len(toProbe) < workers {
+		workers = len(toProbe)
 	}
 	for range workers {
 		wg.Add(1)
@@ -234,14 +270,16 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 				mu.Lock()
 				if probeErr != nil {
 					warnings = append(warnings, fmt.Sprintf("%s: %v", filepath.ToSlash(item.relative), probeErr))
+					probeErrors[item.relative] = probeErr.Error()
 				} else {
+					video.IndexStatus = probeStatus[item.relative]
 					result.Videos = append(result.Videos, video)
 				}
 				mu.Unlock()
 			}
 		}()
 	}
-	for _, item := range candidates {
+	for _, item := range toProbe {
 		select {
 		case work <- item:
 		case <-ctx.Done():
@@ -257,5 +295,44 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 	})
 	sort.Strings(warnings)
 	result.Warnings = warnings
+	videoByPath := make(map[string]Video, len(result.Videos))
+	for _, video := range result.Videos {
+		videoByPath[video.Path] = video
+	}
+	probedPaths := make(map[string]bool, len(toProbe))
+	for _, item := range toProbe {
+		probedPaths[item.relative] = true
+	}
+	files := make([]scannedFile, 0, len(candidates))
+	for _, item := range candidates {
+		record := scannedFile{
+			Path:       item.relative,
+			Name:       filepath.Base(item.relative),
+			Directory:  filepath.ToSlash(filepath.Dir(item.relative)),
+			Extension:  strings.ToLower(filepath.Ext(item.relative)),
+			Size:       item.info.Size(),
+			ModifiedAt: item.info.ModTime(),
+			Probed:     probedPaths[item.relative],
+			ProbeError: probeErrors[item.relative],
+		}
+		if video, ok := videoByPath[item.relative]; ok {
+			videoCopy := video
+			record.Video = &videoCopy
+		}
+		files = append(files, record)
+	}
+	if err := s.store.saveScan(
+		ctx,
+		s.fs.root,
+		clean,
+		recursive,
+		files,
+		result.Probed,
+		result.Reused,
+		len(warnings),
+		startedAt,
+	); err != nil {
+		return ScanResult{}, err
+	}
 	return result, nil
 }
