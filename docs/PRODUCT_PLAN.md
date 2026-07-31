@@ -40,9 +40,11 @@ Browser UI
           ▼
 Single Go binary
   ├── sandboxed filesystem service
-  ├── FFprobe scanner + thumbnail cache
-  ├── in-memory job scheduler
-  ├── FFmpeg x264 command runner
+  ├── incremental FFprobe scanner + thumbnail cache
+  ├── SQLite media index + recent-folder registry
+  ├── persistent, recoverable job scheduler
+  ├── sample-estimation + FFmpeg command runner
+  ├── configurable recovery/permanent cleanup + undo history
   └── embedded static UI
           │
           ▼
@@ -64,8 +66,10 @@ FFmpeg / FFprobe child processes
 
 ### M2 — durable daily-driver
 
-- SQLite job/review history and restart recovery
-- cancel/pause/retry controls and graceful shutdown of child processes
+- persistent media index and recent-folder restoration (implemented)
+- SQLite job/review history and restart recovery (implemented)
+- cancel/pause/retry/reorder controls and graceful child-process shutdown
+  (implemented)
 - filesystem watcher or explicit rescan reconciliation
 - generated browser-compatible proxies for unsupported source codecs
 - collision policy and configurable output mirror directory
@@ -86,14 +90,13 @@ FFmpeg / FFprobe child processes
 - accessibility and keyboard workflow pass
 - authenticated non-loopback mode if remote access is ever enabled
 
-## Prototype boundaries
+## Current boundaries
 
-The current scheduler and review records are process-local. Browser playback
-also depends on source codec support; compressed MP4 outputs are broadly
-playable, but a FLV or unusual source may need a proxy before the original side
-can play. The server intentionally binds to loopback by default and should not
-be exposed to a network in its prototype form.
+Browser playback depends on source codec support; compressed MP4 outputs are
+broadly playable, but a FLV or unusual source may need a proxy before the
+original side can play. The server intentionally binds to loopback by default
+and should not be exposed to a network without an authentication layer.
 
 The detailed implementation sequence for persistence, recent folders, advanced
-selection, sample estimates, recoverable queues, and recycle-bin cleanup lives
+selection, sample estimates, recoverable queues, and recovery-folder cleanup lives
 in [ROADMAP.md](ROADMAP.md).

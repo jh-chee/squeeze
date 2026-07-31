@@ -10,12 +10,23 @@ The prototype already supports:
 - nested-folder browsing and recursive scans
 - thumbnails and FFprobe metadata
 - sorting by size, duration, and size-per-second
+- advanced size, duration, storage-rate, resolution, codec, folder, date, and
+  filename filters with persistent named presets
+- bulk selection across the complete result set, including top-N, inversion,
+  and source-size targets
 - batch selection with sequential or bounded-parallel execution
 - detected H.264/H.265 software and GPU encoders with encoder-specific quality controls
 - CRF/quality, preset, audio, output-size, container, and postfix settings
 - live per-file progress and batch savings
+- sample-based size/time estimates with confidence ranges and cache reuse
+- a persistent queue with pause, stop-after-current, cancel, retry, reorder,
+  concurrency, restart recovery, and disk-space preflight
 - uninterrupted original/compressed review with synchronized playback
-- approval deletes the original; rejection deletes only the compressed copy
+- configurable review cleanup: use the Squeeze recovery folder or permanently
+  delete
+- persistent review history with one-click recovery undo and safe bulk cleanup
+- a persistent SQLite media index with incremental rescans
+- recent folders that survive browser refresh and process restart
 - a single Go binary with the web UI embedded
 
 ## Run from source
@@ -36,7 +47,9 @@ make build
 Squeeze opens <http://127.0.0.1:8787> automatically. Paste the absolute media
 folder path into the setup screen. Under WSL, either `C:\Users\you\Videos` or
 `/mnt/c/Users/you/Videos` works. The browser can only navigate inside the
-selected folder; this avoids exposing the rest of the machine.
+selected folder; this avoids exposing the rest of the machine. Squeeze
+remembers folders in its local SQLite library and automatically reopens the
+most recently used accessible folder the next time it starts.
 
 The system folder picker remains an optional fallback. On Windows, macOS, and
 WSL it uses built-in system facilities. WSL
@@ -47,6 +60,10 @@ or YAD. Headless systems can bypass the graphical picker:
 ```sh
 ./bin/squeeze -root /path/to/your/videos -open=false
 ```
+
+By default, the library database is stored in the operating system's user
+configuration directory. Use `-data-dir /path/to/squeeze-data` to keep it in a
+specific location, such as beside a portable binary.
 
 For development:
 
@@ -80,12 +97,20 @@ installed and available on `PATH`.
   absolute paths, traversal, and symlinks that escape the root are rejected.
 - Outputs are written beside their originals with a postfix such as
   `_squeezed`. Existing files are never overwritten.
-- Originals can only be deleted from a completed review whose output still
-  exists. The UI requires a second explicit confirmation.
-- Rejected compressed copies can only be deleted while their original still
-  exists and is non-empty.
-- Job history is currently in memory, so it resets when the process restarts.
-  Files already written to disk are not affected.
+- Originals can only be removed from a completed review whose output still
+  exists. Rejected compressed copies can only be removed while their original
+  still exists and is non-empty. The UI requires explicit confirmation and
+  clearly distinguishes recoverable from permanent cleanup.
+- Recoverable files are moved, never copied, into `.squeeze-trash/files` inside
+  the configured media root. This keeps large moves atomic and same-filesystem.
+  The directory is hidden from browsing and scans; SQLite records the original
+  path for Undo.
+- After all completed outputs are reviewed, **Empty recovery folder**
+  permanently removes its contents and records that Undo is no longer
+  available.
+- Media metadata, folder history, jobs, tasks, review decisions, estimates, and
+  saved filters persist in SQLite. Running work is marked Interrupted during
+  graceful shutdown or restart rather than being silently resumed.
 
 See [docs/PRODUCT_PLAN.md](docs/PRODUCT_PLAN.md) for the product shape and
 [docs/ROADMAP.md](docs/ROADMAP.md) for the prioritized daily-driver roadmap.

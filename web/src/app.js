@@ -1,6 +1,24 @@
 const LIBRARY_PAGE_SIZE = 36;
 const LIBRARY_PREFERENCES_KEY = "squeeze.libraryPreferences.v1";
 const LIBRARY_CACHE_KEY = "squeeze.libraryCache.v1";
+const EMPTY_FILTERS = Object.freeze({
+  minSizeMB: "",
+  maxSizeMB: "",
+  minDurationMinutes: "",
+  maxDurationMinutes: "",
+  minStorageMBMinute: "",
+  maxStorageMBMinute: "",
+  minHeight: "",
+  codec: "",
+  extension: "",
+  folder: "",
+  modifiedAfter: "",
+  modifiedBefore: "",
+  includePattern: "",
+  excludePattern: "",
+  indexStatus: "",
+  excludeOutputs: true,
+});
 
 const state = {
   view: "library",
@@ -14,6 +32,18 @@ const state = {
   sortDirection: "desc",
   libraryLayout: "grid",
   search: "",
+  filters: { ...EMPTY_FILTERS },
+  filtersOpen: false,
+  savedFilters: [],
+  activeSavedFilter: "",
+  bulkCount: 25,
+  reclaimTargetGB: 10,
+  estimate: null,
+  estimating: false,
+  cleanupMode: "recovery",
+  recovery: { count: 0, bytes: 0, pendingReviews: 0 },
+  savingCleanupMode: false,
+  emptyingRecovery: false,
   libraryVisibleCount: LIBRARY_PAGE_SIZE,
   scanning: false,
   picking: false,
@@ -21,6 +51,8 @@ const state = {
   rootInput: "",
   rootDialog: false,
   folderDialog: false,
+  recentFolders: [],
+  scanStats: null,
   jobs: [],
   settings: {
     crf: 23,
@@ -79,6 +111,7 @@ function saveLibraryPreferences() {
         layout: state.libraryLayout,
         sort: state.sort,
         sortDirection: state.sortDirection,
+        filters: state.filters,
       }),
     );
   } catch {
@@ -87,6 +120,10 @@ function saveLibraryPreferences() {
 }
 
 function restoreLibraryPreferences(health) {
+  if (health.rootSelected) {
+    state.chosenFolder = health.scanPath || ".";
+    state.recursive = health.recursive ?? true;
+  }
   const preferences = readLibraryPreferences();
   if (!preferences) return;
   if (!health.rootSelected) {
@@ -101,6 +138,9 @@ function restoreLibraryPreferences(health) {
     state.sort = preferences.sort;
   }
   state.sortDirection = preferences.sortDirection === "asc" ? "asc" : "desc";
+  if (preferences.filters && typeof preferences.filters === "object") {
+    state.filters = { ...EMPTY_FILTERS, ...preferences.filters };
+  }
 }
 
 function restoreLibraryCache(health) {
@@ -228,6 +268,12 @@ function selectedBytes() {
     .reduce((total, video) => total + video.size, 0);
 }
 
+function selectedDuration() {
+  return state.videos
+    .filter((video) => state.selected.has(video.path))
+    .reduce((total, video) => total + video.duration, 0);
+}
+
 function pendingReviewTasks() {
   return state.jobs.flatMap((job) =>
     job.tasks
@@ -236,8 +282,26 @@ function pendingReviewTasks() {
   );
 }
 
+function reviewHistoryTasks() {
+  return state.jobs
+    .flatMap((job) =>
+      job.tasks
+        .filter((task) => task.reviewDecision)
+        .map((task) => ({ ...task, jobId: job.id, jobCreatedAt: job.createdAt })),
+    )
+    .sort(
+      (a, b) =>
+        new Date(b.reviewedAt || b.jobCreatedAt).getTime() -
+        new Date(a.reviewedAt || a.jobCreatedAt).getTime(),
+    );
+}
+
 function activeJobs() {
   return state.jobs.filter((job) => job.status === "queued" || job.status === "running");
+}
+
+function rootChangeLocked() {
+  return state.jobs.some((job) => ["queued", "running", "paused"].includes(job.status));
 }
 
 function queueJobs() {
@@ -245,6 +309,9 @@ function queueJobs() {
     (job) =>
       job.status === "queued" ||
       job.status === "running" ||
+      job.status === "paused" ||
+      job.status === "interrupted" ||
+      job.status === "cancelled" ||
       job.tasks.some((task) => task.state === "failed"),
   );
 }
@@ -333,14 +400,76 @@ function render() {
   }
 }
 
-function sortedVideos() {
+function optionalNumber(value) {
+  const parsed = Number(value);
+  return value === "" || !Number.isFinite(parsed) ? null : parsed;
+}
+
+function matchesPattern(value, pattern) {
+  const trimmed = String(pattern || "").trim();
+  if (!trimmed) return true;
+  const escaped = trimmed
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replaceAll("*", ".*");
+  try {
+    return new RegExp(escaped, "i").test(value);
+  } catch {
+    return value.toLowerCase().includes(trimmed.toLowerCase());
+  }
+}
+
+function filteredVideos() {
   const term = state.search.trim().toLowerCase();
-  const list = state.videos.filter(
-    (video) =>
-      !term ||
-      video.name.toLowerCase().includes(term) ||
-      video.directory.toLowerCase().includes(term),
-  );
+  const filters = state.filters;
+  const minSize = optionalNumber(filters.minSizeMB);
+  const maxSize = optionalNumber(filters.maxSizeMB);
+  const minDuration = optionalNumber(filters.minDurationMinutes);
+  const maxDuration = optionalNumber(filters.maxDurationMinutes);
+  const minStorage = optionalNumber(filters.minStorageMBMinute);
+  const maxStorage = optionalNumber(filters.maxStorageMBMinute);
+  const minHeight = optionalNumber(filters.minHeight);
+  const modifiedAfter = filters.modifiedAfter ? new Date(`${filters.modifiedAfter}T00:00:00`).getTime() : null;
+  const modifiedBefore = filters.modifiedBefore ? new Date(`${filters.modifiedBefore}T23:59:59.999`).getTime() : null;
+  return state.videos.filter((video) => {
+    const sizeMB = video.size / 1_000_000;
+    const durationMinutes = video.duration / 60;
+    const storageMBMinute = (video.bytesPerSecond * 60) / 1_000_000;
+    const modified = new Date(video.modifiedAt).getTime();
+    const extension = video.name.includes(".")
+      ? `.${video.name.split(".").pop().toLowerCase()}`
+      : "";
+    const filenameStem = extension ? video.name.slice(0, -extension.length) : video.name;
+    if (
+      term &&
+      !video.name.toLowerCase().includes(term) &&
+      !video.directory.toLowerCase().includes(term)
+    ) {
+      return false;
+    }
+    if (minSize !== null && sizeMB < minSize) return false;
+    if (maxSize !== null && sizeMB > maxSize) return false;
+    if (minDuration !== null && durationMinutes < minDuration) return false;
+    if (maxDuration !== null && durationMinutes > maxDuration) return false;
+    if (minStorage !== null && storageMBMinute < minStorage) return false;
+    if (maxStorage !== null && storageMBMinute > maxStorage) return false;
+    if (minHeight !== null && video.height < minHeight) return false;
+    if (filters.codec && video.codec !== filters.codec) return false;
+    if (filters.extension && extension !== filters.extension) return false;
+    if (filters.folder && video.directory !== filters.folder) return false;
+    if (modifiedAfter !== null && modified < modifiedAfter) return false;
+    if (modifiedBefore !== null && modified > modifiedBefore) return false;
+    if (!matchesPattern(video.name, filters.includePattern)) return false;
+    if (filters.excludePattern && matchesPattern(video.name, filters.excludePattern)) return false;
+    if (filters.indexStatus && video.indexStatus !== filters.indexStatus) return false;
+    if (filters.excludeOutputs && state.settings.postfix && filenameStem.endsWith(state.settings.postfix)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function sortedVideos() {
+  const list = filteredVideos();
   const selectors = {
     opportunity: (video) => video.bytesPerSecond,
     size: (video) => video.size,
@@ -349,7 +478,7 @@ function sortedVideos() {
     name: (video) => video.name.toLowerCase(),
   };
   const selector = selectors[state.sort];
-  return list.sort((a, b) => {
+  return [...list].sort((a, b) => {
     const av = selector(a);
     const bv = selector(b);
     const comparison = typeof av === "string" ? av.localeCompare(bv) : av - bv;
@@ -360,7 +489,7 @@ function sortedVideos() {
 function libraryView() {
   const videos = sortedVideos();
   const visibleVideos = videos.slice(0, state.libraryVisibleCount);
-  const rootLocked = state.jobs.length > 0;
+  const rootLocked = rootChangeLocked();
   const action = `
     <button class="button primary" data-action="open-root-dialog" ${rootLocked ? "disabled" : ""} title="${rootLocked ? "Restart Squeeze to choose a different media root after creating jobs" : ""}">
       ${icons.folder}<span>${rootLocked ? "Folder locked for this session" : state.health?.rootSelected ? "Change media path" : "Set media path"}</span>
@@ -375,6 +504,7 @@ function libraryView() {
       )}
       ${state.health?.rootSelected ? folderRibbon() : rootChooser()}
       ${state.health?.rootSelected ? libraryToolbar(videos) : ""}
+      ${state.health?.rootSelected && state.filtersOpen ? advancedFilters() : ""}
       ${
         state.scanning
           ? scanSkeleton()
@@ -398,7 +528,9 @@ function folderRibbon() {
       <div>
         <span>Scanning from</span>
         <strong>${escapeHTML(state.chosenFolder === "." ? state.health?.rootName || "Media root" : state.chosenFolder)}</strong>
+        ${state.scanStats ? `<small>${state.scanStats.reused.toLocaleString()} indexed · ${state.scanStats.probed.toLocaleString()} probed</small>` : ""}
       </div>
+      ${recentFolderPicker()}
       <label class="toggle-row">
         <input type="checkbox" id="recursive" ${state.recursive ? "checked" : ""} />
         <span class="toggle"></span>
@@ -412,6 +544,25 @@ function folderRibbon() {
   `;
 }
 
+function recentFolderPicker() {
+  if (!state.recentFolders.length) return "";
+  return `
+    <label class="recent-folder-picker">
+      <span>Recent folder</span>
+      <select id="recentFolder" ${rootChangeLocked() ? "disabled" : ""}>
+        ${state.recentFolders
+          .map(
+            (folder) => `
+              <option value="${escapeHTML(folder.path)}" ${folder.active ? "selected" : ""} ${folder.status === "missing" ? "disabled" : ""}>
+                ${escapeHTML(folder.name)} · ${folder.videoCount.toLocaleString()} videos · ${formatBytes(folder.totalBytes)}${folder.status === "missing" ? " · missing" : ""}
+              </option>`,
+          )
+          .join("")}
+      </select>
+    </label>
+  `;
+}
+
 function rootChooser() {
   return `
     <div class="root-chooser">
@@ -419,6 +570,7 @@ function rootChooser() {
       <p class="eyebrow">No media folder selected</p>
       <h2>Tell Squeeze where your videos live.</h2>
       <p>Paste an absolute Linux or Windows path. Under WSL, paths such as <code>C:\\Users\\you\\Videos</code> are translated automatically.</p>
+      ${recentFolderPicker()}
       ${rootPathEntry("root-path")}
       <div class="root-divider"><span>or</span></div>
       <button class="button quiet" data-action="pick-root" ${state.picking ? "disabled" : ""}>
@@ -443,14 +595,21 @@ function rootPathEntry(id) {
   `;
 }
 
+function activeFilterCount() {
+  return Object.keys(EMPTY_FILTERS).filter(
+    (key) => String(state.filters[key]) !== String(EMPTY_FILTERS[key]),
+  ).length;
+}
+
 function libraryToolbar(videos) {
   const allSelected = videos.length && videos.every((video) => state.selected.has(video.path));
+  const filterCount = activeFilterCount();
   return `
     <div class="library-toolbar">
       <label class="check-row">
         <input type="checkbox" data-action="select-all" ${allSelected ? "checked" : ""} />
         <span></span>
-        ${videos.length} video${videos.length === 1 ? "" : "s"}
+        ${videos.length} matching video${videos.length === 1 ? "" : "s"}
       </label>
       <div class="toolbar-right">
         <label class="search-box">
@@ -466,12 +625,127 @@ function libraryToolbar(videos) {
             <option value="name" ${state.sort === "name" ? "selected" : ""}>Name ${state.sort === "name" && state.sortDirection === "desc" ? "Z–A" : "A–Z"}</option>
           </select>
         </label>
+        <button class="filter-toggle ${state.filtersOpen ? "active" : ""}" data-action="toggle-filters">
+          Filters${filterCount ? `<em>${filterCount}</em>` : ""}
+        </button>
         <div class="layout-switch" aria-label="Library layout">
           <button data-action="set-layout" data-layout="grid" class="${state.libraryLayout === "grid" ? "active" : ""}" aria-label="Grid view" title="Grid view">${icons.grid}</button>
           <button data-action="set-layout" data-layout="table" class="${state.libraryLayout === "table" ? "active" : ""}" aria-label="Table view" title="Table view">${icons.table}</button>
         </div>
       </div>
     </div>
+  `;
+}
+
+function uniqueVideoValues(selector) {
+  return [...new Set(state.videos.map(selector).filter(Boolean))].sort((a, b) =>
+    String(a).localeCompare(String(b)),
+  );
+}
+
+function filterInput(key, label, suffix = "", type = "number") {
+  return `
+    <label>
+      <span>${label}</span>
+      <div class="${suffix ? "input-suffix" : ""}">
+        <input data-filter="${key}" type="${type}" value="${escapeHTML(state.filters[key])}" ${type === "number" ? 'min="0" step="any"' : ""} />
+        ${suffix ? `<i>${suffix}</i>` : ""}
+      </div>
+    </label>
+  `;
+}
+
+function filterSelect(key, label, options) {
+  return `
+    <label>
+      <span>${label}</span>
+      <select data-filter="${key}">
+        <option value="">Any</option>
+        ${options
+          .map(
+            ([value, title]) =>
+              `<option value="${escapeHTML(value)}" ${String(state.filters[key]) === String(value) ? "selected" : ""}>${escapeHTML(title)}</option>`,
+          )
+          .join("")}
+      </select>
+    </label>
+  `;
+}
+
+function advancedFilters() {
+  const codecs = uniqueVideoValues((video) => video.codec).map((value) => [value, value.toUpperCase()]);
+  const extensions = uniqueVideoValues((video) => {
+    const index = video.name.lastIndexOf(".");
+    return index >= 0 ? video.name.slice(index).toLowerCase() : "";
+  }).map((value) => [value, value]);
+  const folders = uniqueVideoValues((video) => video.directory).map((value) => [
+    value,
+    value === "." ? "Root folder" : value,
+  ]);
+  return `
+    <section class="filter-panel">
+      <header>
+        <div><p class="eyebrow">Full-library query</p><h2>Narrow the batch</h2></div>
+        <button class="text-button" data-action="clear-filters">Reset filters</button>
+      </header>
+      <div class="filter-grid">
+        ${filterInput("minSizeMB", "Minimum size", "MB")}
+        ${filterInput("maxSizeMB", "Maximum size", "MB")}
+        ${filterInput("minDurationMinutes", "Minimum duration", "min")}
+        ${filterInput("maxDurationMinutes", "Maximum duration", "min")}
+        ${filterInput("minStorageMBMinute", "Minimum storage rate", "MB/min")}
+        ${filterInput("maxStorageMBMinute", "Maximum storage rate", "MB/min")}
+        ${filterSelect("minHeight", "Minimum resolution", [
+          ["720", "720p"],
+          ["1080", "1080p"],
+          ["1440", "1440p"],
+          ["2160", "2160p / 4K"],
+        ])}
+        ${filterSelect("codec", "Codec", codecs)}
+        ${filterSelect("extension", "Container", extensions)}
+        ${filterSelect("folder", "Folder", folders)}
+        ${filterInput("modifiedAfter", "Modified after", "", "date")}
+        ${filterInput("modifiedBefore", "Modified before", "", "date")}
+        ${filterInput("includePattern", "Filename includes", "", "text")}
+        ${filterInput("excludePattern", "Filename excludes", "", "text")}
+        ${filterSelect("indexStatus", "Latest scan", [
+          ["new", "New"],
+          ["changed", "Changed"],
+          ["unchanged", "Unchanged"],
+        ])}
+        <label class="filter-check">
+          <input type="checkbox" data-filter="excludeOutputs" ${state.filters.excludeOutputs ? "checked" : ""} />
+          <span>Hide files ending in ${escapeHTML(state.settings.postfix || "the output postfix")}</span>
+        </label>
+      </div>
+      <div class="filter-presets">
+        <label>
+          <span>Saved filter</span>
+          <select id="savedFilter">
+            <option value="">Choose a preset…</option>
+            ${state.savedFilters
+              .map(
+                (item) =>
+                  `<option value="${item.id}" ${String(item.id) === String(state.activeSavedFilter) ? "selected" : ""}>${escapeHTML(item.name)}</option>`,
+              )
+              .join("")}
+          </select>
+        </label>
+        <button class="button quiet" data-action="apply-saved-filter" ${state.activeSavedFilter ? "" : "disabled"}>Apply</button>
+        <button class="button quiet" data-action="delete-saved-filter" ${state.activeSavedFilter ? "" : "disabled"}>Delete</button>
+        <label class="preset-name"><span>Preset name</span><input id="filterPresetName" maxlength="80" placeholder="Large archival files" /></label>
+        <button class="button primary" data-action="save-filter">Save current</button>
+      </div>
+      <div class="bulk-tools">
+        <div><strong>Bulk selection</strong><small>Actions use all matching videos, including rows not rendered yet.</small></div>
+        <label><span>Top</span><input id="bulkCount" type="number" min="1" max="10000" value="${state.bulkCount}" /></label>
+        <button class="button quiet" data-action="select-top">Select top</button>
+        <label><span>Source target</span><div class="input-suffix"><input id="reclaimTarget" type="number" min="0.1" step="0.1" value="${state.reclaimTargetGB}" /><i>GB</i></div></label>
+        <button class="button quiet" data-action="select-target">Select to target</button>
+        <button class="button quiet" data-action="invert-selection">Invert matching</button>
+        <button class="text-button" data-action="clear-selection">Clear selection</button>
+      </div>
+    </section>
   `;
 }
 
@@ -593,7 +867,8 @@ function selectionDock() {
     <div class="selection-dock">
       <div class="selection-count"><strong>${state.selected.size}</strong><span>selected</span></div>
       <div class="dock-divider"></div>
-      <div><small>Source size</small><strong>${formatBytes(selectedBytes())}</strong></div>
+      <div class="selection-stat"><small>Source size</small><strong>${formatBytes(selectedBytes())}</strong></div>
+      <div class="selection-stat"><small>Total runtime</small><strong>${formatDuration(selectedDuration())}</strong></div>
       <button class="button primary" data-view="encode">
         Configure compression ${icons.chevron}
       </button>
@@ -839,6 +1114,7 @@ function encodeView() {
           <h2>video${count === 1 ? "" : "s"} queued</h2>
           <p>${formatBytes(selectedBytes())} of source media</p>
           <div class="run-rule"></div>
+          ${estimatePanel()}
           <fieldset>
             <legend>Execution</legend>
             <label class="radio-card ${state.settings.mode === "sequential" ? "active" : ""}">
@@ -861,6 +1137,40 @@ function encodeView() {
           ${count ? "" : `<button class="text-button" data-view="library">Return to the library to select videos</button>`}
         </aside>
       </div>
+    </section>
+  `;
+}
+
+function estimatePanel() {
+  const selectedVideos = state.videos
+    .filter((video) => state.selected.has(video.path))
+    .sort((a, b) => b.size - a.size);
+  const representative = selectedVideos[0];
+  if (!representative) return "";
+  const estimate =
+    state.estimate?.path === representative.path ? state.estimate : null;
+  return `
+    <section class="estimate-panel">
+      <div>
+        <span>Sample estimate</span>
+        <strong title="${escapeHTML(representative.name)}">${escapeHTML(representative.name)}</strong>
+        <small>${selectedVideos.length > 1 ? "Largest selected video" : "Selected video"} · three short samples when duration allows</small>
+      </div>
+      ${
+        estimate
+          ? `
+            <dl class="estimate-result">
+              <div><dt>Projected output</dt><dd>${formatBytes(estimate.projectedBytes)}</dd></div>
+              <div><dt>Confidence range</dt><dd>${formatBytes(estimate.lowerBytes)}–${formatBytes(estimate.upperBytes)}</dd></div>
+              <div><dt>Projected saving</dt><dd class="${estimate.savedBytes < 0 ? "bad" : ""}">${estimate.savedBytes < 0 ? "+" : "−"}${formatBytes(Math.abs(estimate.savedBytes))} · ${formatPercent(estimate.savedPercent)}</dd></div>
+              <div><dt>Encode time</dt><dd>about ${formatDuration(estimate.estimatedSeconds)} · ${estimate.encodingSpeed.toFixed(2)}×</dd></div>
+            </dl>
+            <small class="estimate-method">${estimate.cached ? "Cached" : "Measured now"} from ${estimate.sampleCount} sample${estimate.sampleCount === 1 ? "" : "s"} (${formatDuration(estimate.totalSampleSeconds)} total) at ${estimate.samplePositions.map(formatDuration).join(", ")}. Estimates vary with scene complexity.</small>`
+          : `<p>Measure representative sections with the current recipe before committing to the full encode.</p>`
+      }
+      <button class="button quiet wide" data-action="estimate" ${state.estimating ? "disabled" : ""}>
+        ${state.estimating ? `<span class="spinner"></span> Encoding samples…` : estimate ? "Refresh estimate" : "Estimate size & time"}
+      </button>
     </section>
   `;
 }
@@ -943,7 +1253,11 @@ function queueView() {
 
 function jobCard(job) {
   const running = job.status === "queued" || job.status === "running";
-  const visibleTasks = running ? job.tasks : job.tasks.filter((task) => task.state === "failed");
+  const controllable = running || job.status === "paused";
+  const visibleTasks =
+    controllable || job.status === "interrupted" || job.status === "cancelled"
+      ? job.tasks
+      : job.tasks.filter((task) => task.state === "failed");
   const hasPendingReviews = job.tasks.some(
     (task) => task.state === "completed" && !task.reviewDecision,
   );
@@ -960,8 +1274,9 @@ function jobCard(job) {
         <div class="job-savings"><strong>${job.totalOutputBytes ? formatBytes(job.savedBytes) : "Calculating"}</strong><span> saved</span></div>
       </header>
       <div class="overall-progress"><i style="width:${progress}%"></i></div>
+      ${jobControls(job)}
       <div class="task-list">
-        ${visibleTasks.map(taskRow).join("")}
+        ${visibleTasks.map((task) => taskRow(task, job)).join("")}
       </div>
       ${
         job.status.startsWith("completed")
@@ -972,8 +1287,41 @@ function jobCard(job) {
   `;
 }
 
-function taskRow(task) {
+function jobControls(job) {
+  const retryable = job.tasks.some((task) =>
+    ["failed", "interrupted", "cancelled"].includes(task.state),
+  );
+  const hasQueued = job.tasks.some((task) => task.state === "queued");
+  const active = ["queued", "running", "paused"].includes(job.status);
+  return `
+    <div class="job-controls">
+      ${
+        job.status === "paused"
+          ? `<button class="button quiet" data-action="resume-job" data-job="${job.id}" ${hasQueued ? "" : "disabled"}>Resume</button>`
+          : ["queued", "running"].includes(job.status)
+            ? `<button class="button quiet" data-action="pause-job" data-job="${job.id}">Pause queue</button>
+               <button class="button quiet" data-action="stop-after-current" data-job="${job.id}">Stop after current</button>`
+            : ""
+      }
+      ${retryable ? `<button class="button quiet" data-action="retry-job" data-job="${job.id}">Retry unfinished</button>` : ""}
+      ${
+        active
+          ? `<button class="button danger subtle" data-action="cancel-job" data-job="${job.id}">Cancel job</button>`
+          : `<button class="text-button" data-action="clear-job" data-job="${job.id}">Clear from history</button>`
+      }
+      ${
+        active
+          ? `<label class="job-concurrency"><span>Concurrency</span><input type="number" min="1" max="8" value="${job.settings.parallelism}" data-job-concurrency="${job.id}" /></label>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function taskRow(task, job) {
   const displayState = task.rejected ? "compressed copy rejected" : task.speed || task.state;
+  const retryable = ["failed", "interrupted", "cancelled"].includes(task.state);
+  const cancellable = ["queued", "running", "interrupted"].includes(task.state);
   return `
     <div class="task-row">
       <div class="task-icon ${task.rejected ? "rejected" : task.state}">${task.rejected ? "×" : task.state === "completed" ? icons.check : task.state === "failed" ? "!" : icons.play}</div>
@@ -986,12 +1334,23 @@ function taskRow(task) {
         <strong>${task.outputBytes ? formatBytes(task.outputBytes) : `${Math.round(task.progress * 100)}%`}</strong>
         <span>${task.outputBytes ? `${task.savedPercent >= 0 ? "↓" : "↑"} ${formatPercent(task.savedPercent)}` : formatBytes(task.inputBytes)}</span>
       </div>
+      <div class="task-controls">
+        ${
+          task.state === "queued"
+            ? `<button data-action="reorder-task" data-direction="up" data-job="${job.id}" data-task="${task.id}" title="Move up">↑</button>
+               <button data-action="reorder-task" data-direction="down" data-job="${job.id}" data-task="${task.id}" title="Move down">↓</button>`
+            : ""
+        }
+        ${retryable ? `<button data-action="retry-task" data-job="${job.id}" data-task="${task.id}" title="Retry">↻</button>` : ""}
+        ${cancellable ? `<button data-action="cancel-task" data-job="${job.id}" data-task="${task.id}" title="Cancel">×</button>` : ""}
+      </div>
     </div>
   `;
 }
 
 function reviewView() {
   const tasks = pendingReviewTasks();
+  const history = reviewHistoryTasks();
   const totalSaved = tasks.reduce((sum, task) => sum + task.savedBytes, 0);
   return `
     <section class="page">
@@ -1000,6 +1359,7 @@ function reviewView() {
         "Keep what looks right.",
         "Compare both versions, inspect the saving, and make the final call. Nothing is removed automatically.",
       )}
+      ${cleanupSettingsPanel(tasks, history)}
       ${
         tasks.length
           ? `
@@ -1009,9 +1369,76 @@ function reviewView() {
               <div><span>Average reduction</span><strong>${formatPercent(tasks.reduce((sum, task) => sum + task.savedPercent, 0) / tasks.length)}</strong></div>
             </div>
             <div class="review-list">${tasks.map(reviewRow).join("")}</div>`
-          : `<div class="empty-state compact"><div class="empty-orbit">${icons.review}<i></i></div><h2>Nothing to compare yet.</h2><p>Completed encodes will appear here with both versions ready to inspect.</p><button class="button primary" data-view="queue">View queue</button></div>`
+          : history.length
+            ? `<div class="empty-state compact"><div class="empty-orbit">${icons.check}<i></i></div><h2>Everything is reviewed.</h2><p>Recoverable actions remain available in the history below.</p></div>`
+            : `<div class="empty-state compact"><div class="empty-orbit">${icons.review}<i></i></div><h2>Nothing to compare yet.</h2><p>Completed encodes will appear here with both versions ready to inspect.</p><button class="button primary" data-view="queue">View queue</button></div>`
+      }
+      ${history.length ? `<section class="review-history"><header><p class="eyebrow">Review history</p><h2>Recent decisions</h2></header>${history.map(reviewHistoryRow).join("")}</section>` : ""}
+    </section>
+  `;
+}
+
+function cleanupSettingsPanel(pending, history) {
+  const recoverable = history.filter((task) => task.undoAvailable);
+  const recoverableBytes = recoverable.reduce(
+    (total, task) =>
+      total + (task.reviewDecision === "approved" ? task.inputBytes : task.outputBytes),
+    0,
+  );
+  const canEmpty = recoverable.length > 0 && pending.length === 0;
+  return `
+    <section class="cleanup-settings">
+      <div>
+        <p class="eyebrow">File cleanup</p>
+        <h2>Choose what removal means</h2>
+        <small>This setting applies to future Approve and Reject actions.</small>
+      </div>
+      <label>
+        <span>Cleanup method</span>
+        <select id="cleanupMode" ${state.savingCleanupMode ? "disabled" : ""}>
+          <option value="recovery" ${state.cleanupMode === "recovery" ? "selected" : ""}>Squeeze recovery folder · Undo available</option>
+          <option value="permanent" ${state.cleanupMode === "permanent" ? "selected" : ""}>Delete permanently · No Undo</option>
+        </select>
+      </label>
+      <div class="recovery-summary">
+        <span>Recovery folder</span>
+        <strong>${recoverable.length} file${recoverable.length === 1 ? "" : "s"} · ${formatBytes(recoverableBytes)}</strong>
+        <small>${escapeHTML(state.health?.root || "Media root")}/.squeeze-trash/files</small>
+      </div>
+      <button class="button danger subtle" data-action="empty-recovery" ${canEmpty && !state.emptyingRecovery ? "" : "disabled"} title="${pending.length ? "Review every completed output first" : recoverable.length ? "Permanently delete all recoverable files" : "Recovery folder is empty"}">
+        ${state.emptyingRecovery ? `<span class="spinner"></span> Cleaning…` : "Empty recovery folder"}
+      </button>
+      ${
+        state.cleanupMode === "permanent"
+          ? `<p class="cleanup-warning">Permanent mode bypasses the recovery folder. Approve and Reject cannot be undone.</p>`
+          : ""
       }
     </section>
+  `;
+}
+
+function reviewHistoryRow(task) {
+  const permanentlyDeleted =
+    task.cleanupMode === "permanent" || task.cleanupMode === "recovery_purged";
+  const labels = task.reviewDecision === "kept_both"
+    ? "Both versions kept"
+    : task.reviewDecision === "approved"
+      ? permanentlyDeleted
+        ? "Original permanently deleted"
+        : "Original moved to Squeeze recovery folder"
+      : permanentlyDeleted
+        ? "Compressed copy permanently deleted"
+        : "Compressed copy moved to Squeeze recovery folder";
+  return `
+    <article>
+      <div><strong>${escapeHTML(task.name)}</strong><small>${escapeHTML(labels)}</small></div>
+      <time>${task.reviewedAt ? new Date(task.reviewedAt).toLocaleString() : "Reviewed"}</time>
+      ${
+        task.undoAvailable
+          ? `<button class="button quiet" data-action="undo-review" data-job="${task.jobId}" data-task="${task.id}">Undo & restore</button>`
+          : `<span class="history-final">${permanentlyDeleted ? "Permanent" : "No undo needed"}</span>`
+      }
+    </article>
   `;
 }
 
@@ -1045,6 +1472,7 @@ function compareDialog() {
   const task = state.compare;
   const preview = task.id === "preview";
   if (preview) return previewDialog(task);
+  const permanentCleanup = state.cleanupMode === "permanent";
   return `
     <div class="modal-backdrop compare-backdrop">
       <section class="modal compare-modal" role="dialog" aria-modal="true" aria-labelledby="compare-title">
@@ -1067,12 +1495,12 @@ function compareDialog() {
           <div class="compare-saving"><span>Space saved</span><strong>${formatBytes(task.savedBytes)} · ${formatPercent(task.savedPercent)}</strong></div>
         </div>
         <footer>
-          <p>${task.originalDeleted ? "The original has been removed." : "Keep either version, or keep both. Destructive actions require confirmation."}</p>
+          <p>${permanentCleanup ? "Permanent cleanup is enabled. Removed files cannot be restored." : "Removed files go to the Squeeze recovery folder and can be restored from Review history."}</p>
           <button class="button danger subtle" data-action="reject-compressed" data-job="${task.jobId}" data-task="${task.id}" ${task.originalDeleted ? "disabled" : ""}>
-            Reject · delete compressed
+            Reject · ${permanentCleanup ? "delete compressed" : "move compressed to recovery"}
           </button>
           <button class="button danger" data-action="delete-original" data-job="${task.jobId}" data-task="${task.id}" ${task.originalDeleted ? "disabled" : ""}>
-            ${task.originalDeleted ? "Original removed" : "Approve · delete original"}
+            ${task.originalDeleted ? "Original removed" : `Approve · ${permanentCleanup ? "delete original" : "move original to recovery"}`}
           </button>
           <button class="button primary" data-action="keep-both" data-job="${task.jobId}" data-task="${task.id}">Keep both</button>
         </footer>
@@ -1130,6 +1558,135 @@ async function openFolderDialog(path = state.chosenFolder) {
   }
 }
 
+async function loadRecentFolders() {
+  try {
+    const result = await api("/api/recent-folders");
+    state.recentFolders = result.folders || [];
+  } catch {
+    state.recentFolders = [];
+  }
+}
+
+async function loadSavedFilters() {
+  try {
+    const result = await api("/api/saved-filters");
+    state.savedFilters = result.filters || [];
+  } catch {
+    state.savedFilters = [];
+  }
+}
+
+async function loadCleanupSettings() {
+  const result = await api("/api/settings/cleanup");
+  state.cleanupMode = result.mode || "recovery";
+  state.recovery = result.recovery || { count: 0, bytes: 0, pendingReviews: 0 };
+}
+
+async function updateCleanupMode(mode) {
+  if (state.savingCleanupMode || !["recovery", "permanent"].includes(mode)) return;
+  state.savingCleanupMode = true;
+  try {
+    const result = await api("/api/settings/cleanup", {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    });
+    state.cleanupMode = result.mode;
+    toast(
+      mode === "permanent"
+        ? "Future review removals will be permanent"
+        : "Future review removals will use the Squeeze recovery folder",
+      mode === "permanent" ? "bad" : "good",
+    );
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.savingCleanupMode = false;
+    render();
+  }
+}
+
+async function emptyRecoveryFolder() {
+  const recoverable = reviewHistoryTasks().filter((task) => task.undoAvailable);
+  if (!recoverable.length || state.emptyingRecovery) return;
+  const estimatedBytes = recoverable.reduce(
+    (total, task) =>
+      total + (task.reviewDecision === "approved" ? task.inputBytes : task.outputBytes),
+    0,
+  );
+  if (
+    !window.confirm(
+      `Permanently delete ${recoverable.length} recovered file${recoverable.length === 1 ? "" : "s"} (${formatBytes(estimatedBytes)})? Undo will no longer be possible.`,
+    )
+  ) {
+    return;
+  }
+  state.emptyingRecovery = true;
+  render();
+  try {
+    const result = await api("/api/recovery", { method: "DELETE" });
+    await loadJobs(false);
+    await loadCleanupSettings();
+    toast(
+      result.removed
+        ? `Recovery folder cleaned · ${formatBytes(result.freedBytes)} freed`
+        : "Recovery folder is already empty",
+    );
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.emptyingRecovery = false;
+    render();
+  }
+}
+
+async function saveCurrentFilter() {
+  const name = document.querySelector("#filterPresetName")?.value.trim();
+  if (!name) {
+    toast("Enter a name for this filter preset", "bad");
+    document.querySelector("#filterPresetName")?.focus();
+    return;
+  }
+  try {
+    const saved = await api("/api/saved-filters", {
+      method: "POST",
+      body: JSON.stringify({ name, filters: state.filters }),
+    });
+    await loadSavedFilters();
+    state.activeSavedFilter = saved.id;
+    toast(`Saved filter “${saved.name}”`);
+    render();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+function applySavedFilter() {
+  const saved = state.savedFilters.find(
+    (item) => String(item.id) === String(state.activeSavedFilter),
+  );
+  if (!saved?.filters) return;
+  state.filters = { ...EMPTY_FILTERS, ...saved.filters };
+  state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+  saveLibraryPreferences();
+  render();
+}
+
+async function deleteSavedFilter() {
+  const saved = state.savedFilters.find(
+    (item) => String(item.id) === String(state.activeSavedFilter),
+  );
+  if (!saved || !window.confirm(`Delete the saved filter “${saved.name}”?`)) return;
+  try {
+    await api(`/api/saved-filters/${saved.id}`, { method: "DELETE" });
+    state.activeSavedFilter = "";
+    await loadSavedFilters();
+    toast("Saved filter deleted");
+    render();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
 async function pickRoot() {
   if (state.picking) return;
   state.picking = true;
@@ -1149,6 +1706,8 @@ async function pickRoot() {
     state.folder = await api("/api/folders?path=.");
     toast(`Media folder selected: ${result.rootName}`);
     await scan();
+    await loadJobs(false);
+    await loadCleanupSettings();
   } catch (error) {
     toast(error.message, "bad");
   } finally {
@@ -1157,10 +1716,10 @@ async function pickRoot() {
   }
 }
 
-async function setRootFromInput() {
+async function setRootFromInput(pathOverride = "", recentFolder = null) {
   if (state.settingRoot) return;
   const input = document.querySelector("[data-root-input]");
-  state.rootInput = input?.value.trim() || state.rootInput.trim();
+  state.rootInput = pathOverride || input?.value.trim() || state.rootInput.trim();
   if (!state.rootInput) {
     toast("Enter a folder path", "bad");
     input?.focus();
@@ -1176,12 +1735,15 @@ async function setRootFromInput() {
     state.health = result;
     state.rootInput = result.root;
     state.rootDialog = false;
-    state.chosenFolder = ".";
+    state.chosenFolder = recentFolder?.scanPath || ".";
+    state.recursive = recentFolder?.recursive ?? true;
     state.videos = [];
     state.selected.clear();
-    state.folder = await api("/api/folders?path=.");
+    state.folder = await api(`/api/folders?path=${encodeURIComponent(state.chosenFolder)}`);
     toast(`Media folder selected: ${result.rootName}`);
     await scan();
+    await loadJobs(false);
+    await loadCleanupSettings();
   } catch (error) {
     toast(error.message, "bad");
   } finally {
@@ -1203,7 +1765,9 @@ async function scan() {
       body: JSON.stringify({ path: state.chosenFolder, recursive: state.recursive }),
     });
     state.videos = result.videos;
+    state.scanStats = { probed: result.probed || 0, reused: result.reused || 0 };
     saveLibraryCache();
+    await loadRecentFolders();
     if (result.warnings?.length) toast(`${result.warnings.length} file(s) could not be read`, "bad");
   } catch (error) {
     toast(error.message, "bad");
@@ -1227,6 +1791,29 @@ function readSettings() {
   state.settings.parallelism = Number(byId("parallelism")?.value || 1);
 }
 
+async function estimateSelectedVideo() {
+  readSettings();
+  const video = state.videos
+    .filter((item) => state.selected.has(item.path))
+    .sort((a, b) => b.size - a.size)[0];
+  if (!video || state.estimating) return;
+  state.estimating = true;
+  state.estimate = null;
+  render();
+  try {
+    state.estimate = await api("/api/estimates", {
+      method: "POST",
+      body: JSON.stringify({ path: video.path, settings: state.settings }),
+    });
+    toast(state.estimate.cached ? "Reused the matching sample estimate" : "Sample estimate is ready");
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.estimating = false;
+    render();
+  }
+}
+
 async function startJob() {
   readSettings();
   try {
@@ -1240,6 +1827,31 @@ async function startJob() {
     toast("Compression job started");
     render();
     pollJobs();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function controlJob(jobID, action, payload = {}) {
+  try {
+    await api(`/api/jobs/${jobID}/${action}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    await loadJobs(false);
+    render();
+    pollJobs();
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function clearJob(jobID) {
+  try {
+    await api(`/api/jobs/${jobID}`, { method: "DELETE" });
+    await loadJobs(false);
+    toast("Job cleared from history");
+    render();
   } catch (error) {
     toast(error.message, "bad");
   }
@@ -1426,6 +2038,7 @@ app.addEventListener("click", async (event) => {
     readSettings();
     state.settings.crf = Number(recipe.dataset.crf);
     state.settings.preset = recipe.dataset.preset;
+    state.estimate = null;
     render();
     return;
   }
@@ -1478,6 +2091,51 @@ app.addEventListener("click", async (event) => {
     saveLibraryPreferences();
     render();
   }
+  if (action === "toggle-filters") {
+    state.filtersOpen = !state.filtersOpen;
+    render();
+  }
+  if (action === "clear-filters") {
+    state.filters = { ...EMPTY_FILTERS };
+    state.activeSavedFilter = "";
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    saveLibraryPreferences();
+    render();
+  }
+  if (action === "save-filter") await saveCurrentFilter();
+  if (action === "apply-saved-filter") applySavedFilter();
+  if (action === "delete-saved-filter") await deleteSavedFilter();
+  if (action === "select-top") {
+    const count = Math.max(1, Math.floor(Number(state.bulkCount) || 1));
+    state.selected.clear();
+    sortedVideos()
+      .slice(0, count)
+      .forEach((video) => state.selected.add(video.path));
+    updateSelectionUI();
+  }
+  if (action === "select-target") {
+    const target = Math.max(0, Number(state.reclaimTargetGB) || 0) * 1_000_000_000;
+    state.selected.clear();
+    let total = 0;
+    for (const video of sortedVideos()) {
+      state.selected.add(video.path);
+      total += video.size;
+      if (total >= target) break;
+    }
+    updateSelectionUI();
+  }
+  if (action === "invert-selection") {
+    sortedVideos().forEach((video) => {
+      if (state.selected.has(video.path)) state.selected.delete(video.path);
+      else state.selected.add(video.path);
+    });
+    updateSelectionUI();
+  }
+  if (action === "clear-selection") {
+    state.selected.clear();
+    updateSelectionUI();
+  }
+  if (action === "estimate") await estimateSelectedVideo();
   if (action === "load-more-videos") loadMoreLibraryVideos();
   if (action === "select-video") {
     const path = actionButton.dataset.path;
@@ -1513,6 +2171,31 @@ app.addEventListener("click", async (event) => {
     });
   }
   if (action === "start-job") await startJob();
+  if (action === "pause-job") await controlJob(actionButton.dataset.job, "pause");
+  if (action === "stop-after-current") {
+    await controlJob(actionButton.dataset.job, "pause", { stopAfterCurrent: true });
+  }
+  if (action === "resume-job") await controlJob(actionButton.dataset.job, "resume");
+  if (action === "retry-job") await controlJob(actionButton.dataset.job, "retry");
+  if (action === "retry-task") {
+    await controlJob(actionButton.dataset.job, "retry", { taskId: actionButton.dataset.task });
+  }
+  if (action === "cancel-job") {
+    if (window.confirm("Cancel this job? Running FFmpeg processes will be stopped and partial outputs removed.")) {
+      await controlJob(actionButton.dataset.job, "cancel");
+    }
+  }
+  if (action === "cancel-task") {
+    await controlJob(actionButton.dataset.job, "cancel", { taskId: actionButton.dataset.task });
+  }
+  if (action === "reorder-task") {
+    await controlJob(actionButton.dataset.job, "reorder", {
+      taskId: actionButton.dataset.task,
+      direction: actionButton.dataset.direction,
+    });
+  }
+  if (action === "clear-job") await clearJob(actionButton.dataset.job);
+  if (action === "empty-recovery") await emptyRecoveryFolder();
   if (action === "compare") {
     selectedPlaybackRate = 1;
     openComparison(findReview(actionButton.dataset.job, actionButton.dataset.task));
@@ -1548,6 +2231,7 @@ app.addEventListener("click", async (event) => {
       });
       state.compare = null;
       await loadJobs(false);
+      await loadCleanupSettings();
       toast("Review complete; both versions kept");
       render();
       pollJobs();
@@ -1556,8 +2240,11 @@ app.addEventListener("click", async (event) => {
     }
   }
   if (action === "reject-compressed") {
+    const permanent = state.cleanupMode === "permanent";
     const confirmed = window.confirm(
-      "Reject this result and permanently delete only the compressed copy? The original will be kept.",
+      permanent
+        ? "Reject this result and permanently delete the compressed copy? The original will be kept, but this cannot be undone."
+        : "Reject this result and move only the compressed copy to the Squeeze recovery folder? The original will be kept and this can be undone.",
     );
     if (!confirmed) return;
     try {
@@ -1566,12 +2253,18 @@ app.addEventListener("click", async (event) => {
         body: JSON.stringify({
           jobId: actionButton.dataset.job,
           taskId: actionButton.dataset.task,
+          cleanupMode: state.cleanupMode,
           confirm: true,
         }),
       });
       state.compare = null;
       await loadJobs(false);
-      toast("Compressed copy deleted; original kept");
+      await loadCleanupSettings();
+      toast(
+        permanent
+          ? "Compressed copy permanently deleted"
+          : "Compressed copy moved to the Squeeze recovery folder",
+      );
       render();
       pollJobs();
     } catch (error) {
@@ -1579,8 +2272,11 @@ app.addEventListener("click", async (event) => {
     }
   }
   if (action === "delete-original") {
+    const permanent = state.cleanupMode === "permanent";
     const confirmed = window.confirm(
-      "Delete the original video permanently? The compressed output will remain, but this cannot be undone.",
+      permanent
+        ? "Approve this result and permanently delete the original? The compressed output will remain, but this cannot be undone."
+        : "Approve this result and move the original to the Squeeze recovery folder? The compressed output will remain and this can be undone.",
     );
     if (!confirmed) return;
     try {
@@ -1589,11 +2285,17 @@ app.addEventListener("click", async (event) => {
         body: JSON.stringify({
           jobId: actionButton.dataset.job,
           taskId: actionButton.dataset.task,
+          cleanupMode: state.cleanupMode,
           confirm: true,
         }),
       });
-      toast("Original removed; compressed version kept");
       await loadJobs(false);
+      await loadCleanupSettings();
+      toast(
+        permanent
+          ? "Original permanently deleted"
+          : "Original moved to the Squeeze recovery folder",
+      );
       state.compare = null;
       render();
       pollJobs();
@@ -1601,9 +2303,26 @@ app.addEventListener("click", async (event) => {
       toast(error.message, "bad");
     }
   }
+  if (action === "undo-review") {
+    try {
+      await api("/api/reviews/undo", {
+        method: "POST",
+        body: JSON.stringify({
+          jobId: actionButton.dataset.job,
+          taskId: actionButton.dataset.task,
+        }),
+      });
+      await loadJobs(false);
+      await loadCleanupSettings();
+      toast("File restored from the Squeeze recovery folder");
+      render();
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
 });
 
-app.addEventListener("change", (event) => {
+app.addEventListener("change", async (event) => {
   if (event.target.id === "sync-seek") {
     const videos = [...document.querySelectorAll("[data-compare-video]")];
     videos.forEach((video) => {
@@ -1617,11 +2336,19 @@ app.addEventListener("change", (event) => {
   if (event.target.id === "videoEncoder") {
     readSettings();
     state.settings.videoEncoder = event.target.value;
+    state.estimate = null;
     render();
+  }
+  if (event.target.id === "cleanupMode") {
+    await updateCleanupMode(event.target.value);
   }
   if (event.target.id === "recursive") {
     state.recursive = event.target.checked;
     scan();
+  }
+  if (event.target.id === "recentFolder") {
+    const recent = state.recentFolders.find((folder) => folder.path === event.target.value);
+    if (recent) await setRootFromInput(recent.path, recent);
   }
   if (event.target.id === "sort") {
     state.sort = event.target.value;
@@ -1630,12 +2357,40 @@ app.addEventListener("change", (event) => {
     saveLibraryPreferences();
     render();
   }
+  if (event.target.id === "savedFilter") {
+    state.activeSavedFilter = event.target.value;
+    render();
+  }
+  if (event.target.matches("select[data-filter], input[type='checkbox'][data-filter]")) {
+    const key = event.target.dataset.filter;
+    state.filters[key] =
+      event.target.type === "checkbox" ? event.target.checked : event.target.value;
+    state.activeSavedFilter = "";
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    saveLibraryPreferences();
+    render();
+  }
   if (event.target.name === "mode") {
     readSettings();
     state.settings.mode = event.target.value;
+    state.estimate = null;
     if (state.settings.mode === "sequential") state.settings.parallelism = 1;
     else if (state.settings.parallelism < 2) state.settings.parallelism = 2;
     render();
+  }
+  if (
+    ["preset", "maxHeight", "audio", "audioBitrate", "container", "postfix", "parallelism"].includes(
+      event.target.id,
+    )
+  ) {
+    readSettings();
+    state.estimate = null;
+    render();
+  }
+  if (event.target.matches("[data-job-concurrency]")) {
+    await controlJob(event.target.dataset.jobConcurrency, "concurrency", {
+      parallelism: Number(event.target.value),
+    });
   }
 });
 
@@ -1652,9 +2407,31 @@ app.addEventListener("input", (event) => {
     input.focus();
     input.setSelectionRange(position, position);
   }
+  if (event.target.matches("input[data-filter]:not([type='checkbox'])")) {
+    const key = event.target.dataset.filter;
+    const position = event.target.selectionStart;
+    state.filters[key] = event.target.value;
+    state.activeSavedFilter = "";
+    state.libraryVisibleCount = LIBRARY_PAGE_SIZE;
+    saveLibraryPreferences();
+    render();
+    const input = document.querySelector(`input[data-filter="${key}"]`);
+    input?.focus();
+    if (position !== null && ["text", "search"].includes(input?.type)) {
+      input.setSelectionRange(position, position);
+    }
+  }
+  if (event.target.id === "bulkCount") {
+    state.bulkCount = Math.max(1, Math.floor(Number(event.target.value) || 1));
+  }
+  if (event.target.id === "reclaimTarget") {
+    state.reclaimTargetGB = Math.max(0, Number(event.target.value) || 0);
+  }
   if (event.target.id === "crf") {
     state.settings.crf = Number(event.target.value);
+    state.estimate = null;
     document.querySelector("#crf-output").textContent = event.target.value;
+    document.querySelector(".estimate-result")?.remove();
   }
 });
 
@@ -1677,6 +2454,9 @@ async function init() {
     state.rootInput = health.root || state.rootInput;
 
     const jobsPromise = api("/api/jobs");
+    const recentFoldersPromise = api("/api/recent-folders");
+    const savedFiltersPromise = api("/api/saved-filters");
+    const cleanupSettingsPromise = api("/api/settings/cleanup");
     let folder = state.folder;
     if (health.rootSelected) {
       try {
@@ -1688,9 +2468,19 @@ async function init() {
         toast("The previous folder is unavailable; showing the media root", "bad");
       }
     }
-    const jobs = await jobsPromise;
+    const [jobs, recentFolders, savedFilters, cleanupSettings] = await Promise.all([
+      jobsPromise,
+      recentFoldersPromise,
+      savedFiltersPromise,
+      cleanupSettingsPromise,
+    ]);
     state.folder = folder;
     state.jobs = jobs.jobs;
+    state.recentFolders = recentFolders.folders || [];
+    state.savedFilters = savedFilters.filters || [];
+    state.cleanupMode = cleanupSettings.mode || "recovery";
+    state.recovery =
+      cleanupSettings.recovery || { count: 0, bytes: 0, pendingReviews: 0 };
     const restoredFromCache = health.rootSelected && restoreLibraryCache(health);
     render();
     pollJobs();
