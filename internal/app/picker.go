@@ -1,0 +1,219 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+var errPickerCancelled = errors.New("folder selection cancelled")
+var errRootLocked = errors.New("the media root cannot be changed after jobs have been created; restart Squeeze to choose another root")
+
+func (s *Server) handlePickFolder(w http.ResponseWriter, _ *http.Request) {
+	selected, err := pickFolder()
+	if errors.Is(err, errPickerCancelled) {
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err := s.configureRoot(selected); errors.Is(err, errRootLocked) {
+		writeAPIError(w, http.StatusConflict, err)
+		return
+	} else if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, s.healthPayload())
+}
+
+func (s *Server) handleSetRoot(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Path string `json:"path"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
+	}
+	selected, err := normalizeEnteredRoot(request.Path)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.configureRoot(selected); errors.Is(err, errRootLocked) {
+		writeAPIError(w, http.StatusConflict, err)
+		return
+	} else if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, s.healthPayload())
+}
+
+func (s *Server) configureRoot(selected string) error {
+	fs, err := newSandbox(selected)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.jobs != nil && s.jobs.hasActive() {
+		return errRootLocked
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	recent, err := s.store.touchFolder(ctx, fs.root, selected)
+	cancel()
+	if err != nil {
+		return err
+	}
+	jobs, err := newJobManager(fs, s.encoderByID, s.store)
+	if err != nil {
+		return err
+	}
+	s.fs = fs
+	s.jobs = jobs
+	s.activeFolder = recent
+	return nil
+}
+
+func normalizeEnteredRoot(raw string) (string, error) {
+	selected := strings.TrimSpace(raw)
+	if selected == "" {
+		return "", errors.New("enter a folder path")
+	}
+	if runtime.GOOS == "linux" && isWSL() && looksLikeWindowsPath(selected) {
+		return windowsPathToWSL(selected)
+	}
+	if selected == "~" || strings.HasPrefix(selected, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		selected = filepath.Join(home, strings.TrimPrefix(selected, "~/"))
+	}
+	if !filepath.IsAbs(selected) {
+		return "", errors.New("enter an absolute folder path")
+	}
+	return filepath.Clean(selected), nil
+}
+
+func pickFolder() (string, error) {
+	command, err := folderPickerCommand()
+	if err != nil {
+		return "", err
+	}
+	output, err := command.CombinedOutput()
+	if err != nil {
+		message := strings.TrimSpace(string(output))
+		if message == "" || strings.Contains(strings.ToLower(message), "cancel") {
+			return "", errPickerCancelled
+		}
+		return "", fmt.Errorf("folder picker failed: %s", message)
+	}
+	selected := strings.TrimSpace(string(output))
+	if selected == "" {
+		return "", errPickerCancelled
+	}
+	if runtime.GOOS == "linux" && isWSL() {
+		selected, err = windowsPathToWSL(selected)
+		if err != nil {
+			return "", err
+		}
+	}
+	absolute, err := filepath.Abs(filepath.Clean(selected))
+	if err != nil {
+		return "", fmt.Errorf("resolve selected folder: %w", err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		return "", fmt.Errorf("open selected folder: %w", err)
+	}
+	if !info.IsDir() {
+		return "", errors.New("the selected path is not a directory")
+	}
+	return absolute, nil
+}
+
+func folderPickerCommand() (*exec.Cmd, error) {
+	switch runtime.GOOS {
+	case "windows":
+		return windowsFolderPicker("powershell.exe"), nil
+	case "darwin":
+		return exec.Command("osascript", "-e", `POSIX path of (choose folder with prompt "Choose a media folder for Squeeze")`), nil
+	default:
+		if isWSL() {
+			powerShell, err := exec.LookPath("powershell.exe")
+			if err != nil {
+				return nil, errors.New("WSL was detected but powershell.exe was not found on PATH; enable Windows PATH integration for WSL")
+			}
+			return windowsFolderPicker(powerShell), nil
+		}
+		if path, err := exec.LookPath("zenity"); err == nil {
+			return exec.Command(path, "--file-selection", "--directory", "--title=Choose a media folder for Squeeze"), nil
+		}
+		if path, err := exec.LookPath("kdialog"); err == nil {
+			return exec.Command(path, "--getexistingdirectory", ".", "--title", "Choose a media folder for Squeeze"), nil
+		}
+		if path, err := exec.LookPath("yad"); err == nil {
+			return exec.Command(path, "--file-selection", "--directory", "--title=Choose a media folder for Squeeze"), nil
+		}
+		return nil, errors.New("no graphical folder picker was found; install Zenity or KDialog, or start Squeeze with -root /path/to/videos")
+	}
+}
+
+func windowsFolderPicker(powerShell string) *exec.Cmd {
+	script := `$shell = New-Object -ComObject Shell.Application; $folder = $shell.BrowseForFolder(0, 'Choose a media folder for Squeeze', 0, 0); if ($null -ne $folder) { [Console]::Write($folder.Self.Path) } else { exit 1 }`
+	return exec.Command(powerShell, "-NoProfile", "-STA", "-Command", script)
+}
+
+func isWSL() bool {
+	if os.Getenv("WSL_INTEROP") != "" || os.Getenv("WSL_DISTRO_NAME") != "" {
+		return true
+	}
+	release, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	return err == nil && looksLikeWSL(string(release))
+}
+
+func looksLikeWSL(release string) bool {
+	release = strings.ToLower(release)
+	return strings.Contains(release, "microsoft") || strings.Contains(release, "wsl")
+}
+
+func looksLikeWindowsPath(path string) bool {
+	if strings.HasPrefix(path, `\\`) {
+		return true
+	}
+	return len(path) >= 3 &&
+		((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+		path[1] == ':' &&
+		(path[2] == '\\' || path[2] == '/')
+}
+
+func windowsPathToWSL(windowsPath string) (string, error) {
+	wslpath, err := exec.LookPath("wslpath")
+	if err != nil {
+		return "", errors.New("WSL folder selection succeeded, but wslpath was not found")
+	}
+	output, err := exec.Command(wslpath, "-u", windowsPath).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("convert selected Windows path for WSL: %s", strings.TrimSpace(string(output)))
+	}
+	converted := strings.TrimSpace(string(output))
+	if converted == "" {
+		return "", errors.New("wslpath returned an empty path")
+	}
+	return converted, nil
+}
