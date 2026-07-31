@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/local/vidcompressor/internal/ui"
+	"github.com/jh-chee/squeeze/internal/ui"
 )
 
 type Server struct {
