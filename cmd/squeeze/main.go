@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/local/vidcompressor/internal/app"
+	"github.com/jh-chee/squeeze/internal/app"
 )
 
 func main() {

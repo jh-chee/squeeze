@@ -1,4 +1,4 @@
-module github.com/local/vidcompressor
+module github.com/jh-chee/squeeze
 
 go 1.26
 
