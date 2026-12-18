@@ -68,11 +68,24 @@ func (s *Server) configureRoot(selected string) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.jobs != nil && s.jobs.hasActive() {
-		return errRootLocked
+	// Serialize root changes on their own lock so the slow parts (stopping the
+	// previous queue, reloading jobs) never hold the request lock.
+	s.rootChange.Lock()
+	defer s.rootChange.Unlock()
+
+	previous, _ := s.currentJobs()
+	if previous != nil {
+		if previous.hasActive() {
+			return errRootLocked
+		}
+		// The outgoing manager owns runner goroutines and possibly an FFmpeg
+		// process that is still winding down. Stop it before replacing it so
+		// it cannot keep writing to the library behind the new root.
+		if err := previous.shutdown(); err != nil {
+			return fmt.Errorf("stop the previous media folder's queue: %w", err)
+		}
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	recent, err := s.store.touchFolder(ctx, fs.root, selected)
 	cancel()
@@ -83,9 +96,11 @@ func (s *Server) configureRoot(selected string) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.fs = fs
 	s.jobs = jobs
 	s.activeFolder = recent
+	s.mu.Unlock()
 	return nil
 }
 

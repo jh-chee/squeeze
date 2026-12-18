@@ -317,7 +317,7 @@ func (m *jobManager) run(jobID string) {
 	}
 	snapshot := cloneJob(job)
 	m.mu.Unlock()
-	_ = m.persist(snapshot)
+	_ = m.persistTracked(snapshot)
 
 	for {
 		m.mu.Lock()
@@ -349,7 +349,7 @@ func (m *jobManager) run(jobID string) {
 				delete(m.runners, jobID)
 				snapshot = cloneJob(job)
 				m.mu.Unlock()
-				_ = m.persist(snapshot)
+				_ = m.persistTracked(snapshot)
 				return
 			}
 			m.cond.Wait()
@@ -363,7 +363,7 @@ func (m *jobManager) run(jobID string) {
 				job.Status = "paused"
 				snapshot = cloneJob(job)
 				m.mu.Unlock()
-				_ = m.persist(snapshot)
+				_ = m.persistTracked(snapshot)
 				continue
 			}
 			m.cond.Wait()
@@ -383,7 +383,7 @@ func (m *jobManager) run(jobID string) {
 			snapshot = cloneJob(job)
 			m.wg.Add(1)
 			m.mu.Unlock()
-			_ = m.persist(snapshot)
+			_ = m.persistTracked(snapshot)
 			go func() {
 				defer m.wg.Done()
 				m.runTask(taskContext, jobID, queuedIndex)
@@ -413,7 +413,7 @@ func (m *jobManager) run(jobID string) {
 			delete(m.runners, jobID)
 			snapshot = cloneJob(job)
 			m.mu.Unlock()
-			_ = m.persist(snapshot)
+			_ = m.persistTracked(snapshot)
 			return
 		}
 		m.cond.Wait()
@@ -421,14 +421,28 @@ func (m *jobManager) run(jobID string) {
 	}
 }
 
+// trackedTask returns the job and the task at index while the job is still
+// tracked. It returns nil when the job was cleared or the task disappeared, so
+// callers can stop instead of dereferencing a removed entry. Callers must hold
+// m.mu.
+func (m *jobManager) trackedTask(jobID string, index int) (*Job, *Task) {
+	job, ok := m.jobs[jobID]
+	if !ok || index < 0 || index >= len(job.Tasks) {
+		return nil, nil
+	}
+	return job, &job.Tasks[index]
+}
+
 func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 	m.mu.RLock()
-	job := m.jobs[jobID]
-	task := &job.Tasks[index]
+	job, task := m.trackedTask(jobID, index)
+	if job == nil {
+		m.mu.RUnlock()
+		return
+	}
 	settings := job.Settings
 	inputPath := task.InputPath
 	outputPath := task.OutputPath
-	duration := task.Duration
 	taskID := task.ID
 	m.mu.RUnlock()
 
@@ -449,9 +463,11 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 		m.failTask(jobID, index, taskID, err)
 		return
 	}
-	duration = video.Duration
+	duration := video.Duration
 	m.mu.Lock()
-	m.jobs[jobID].Tasks[index].Duration = video.Duration
+	if _, current := m.trackedTask(jobID, index); current != nil {
+		current.Duration = duration
+	}
 	m.mu.Unlock()
 
 	outputAbs, _, err := m.fs.outputPath(outputPath)
@@ -491,7 +507,13 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 			continue
 		}
 		m.mu.Lock()
-		current := &m.jobs[jobID].Tasks[index]
+		_, current := m.trackedTask(jobID, index)
+		if current == nil {
+			// The job was cleared; keep draining stdout so FFmpeg is not
+			// blocked on a full pipe, but stop recording progress.
+			m.mu.Unlock()
+			continue
+		}
 		switch key {
 		case "out_time_ms":
 			microseconds, _ := strconv.ParseFloat(value, 64)
@@ -526,8 +548,14 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 
 	finished := time.Now()
 	m.mu.Lock()
-	job = m.jobs[jobID]
-	task = &job.Tasks[index]
+	job, task = m.trackedTask(jobID, index)
+	if job == nil {
+		delete(m.cancels, taskID)
+		delete(m.cancelRequested, taskID)
+		m.cond.Broadcast()
+		m.mu.Unlock()
+		return
+	}
 	task.State = "completed"
 	task.Progress = 1
 	task.OutputBytes = outputInfo.Size()
@@ -541,7 +569,7 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 	snapshot := cloneJob(job)
 	m.cond.Broadcast()
 	m.mu.Unlock()
-	_ = m.persist(snapshot)
+	_ = m.persistTracked(snapshot)
 }
 
 func appendTranscodeSettings(
@@ -571,7 +599,14 @@ func appendTranscodeSettings(
 func (m *jobManager) failTask(jobID string, index int, taskID string, err error) {
 	now := time.Now()
 	m.mu.Lock()
-	task := &m.jobs[jobID].Tasks[index]
+	job, task := m.trackedTask(jobID, index)
+	if job == nil {
+		delete(m.cancels, taskID)
+		delete(m.cancelRequested, taskID)
+		m.cond.Broadcast()
+		m.mu.Unlock()
+		return
+	}
 	switch {
 	case m.closing:
 		task.State = "interrupted"
@@ -586,16 +621,23 @@ func (m *jobManager) failTask(jobID string, index int, taskID string, err error)
 	task.FinishedAt = &now
 	delete(m.cancels, taskID)
 	delete(m.cancelRequested, taskID)
-	snapshot := cloneJob(m.jobs[jobID])
+	snapshot := cloneJob(job)
 	m.cond.Broadcast()
 	m.mu.Unlock()
-	_ = m.persist(snapshot)
+	_ = m.persistTracked(snapshot)
 }
 
 func (m *jobManager) cancelTask(jobID string, index int, taskID string) {
 	now := time.Now()
 	m.mu.Lock()
-	task := &m.jobs[jobID].Tasks[index]
+	job, task := m.trackedTask(jobID, index)
+	if job == nil {
+		delete(m.cancels, taskID)
+		delete(m.cancelRequested, taskID)
+		m.cond.Broadcast()
+		m.mu.Unlock()
+		return
+	}
 	if m.closing {
 		task.State = "interrupted"
 		task.Error = "Squeeze stopped before this encode completed"
@@ -606,10 +648,10 @@ func (m *jobManager) cancelTask(jobID string, index int, taskID string) {
 	task.FinishedAt = &now
 	delete(m.cancels, taskID)
 	delete(m.cancelRequested, taskID)
-	snapshot := cloneJob(m.jobs[jobID])
+	snapshot := cloneJob(job)
 	m.cond.Broadcast()
 	m.mu.Unlock()
-	_ = m.persist(snapshot)
+	_ = m.persistTracked(snapshot)
 }
 
 func (m *jobManager) recalculate(job *Job) {
@@ -655,6 +697,21 @@ func (m *jobManager) list() []Job {
 }
 
 func (m *jobManager) persist(job Job) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return m.store.saveJob(ctx, m.root, job)
+}
+
+// persistTracked skips jobs that were cleared after the snapshot was taken so a
+// finishing encode cannot resurrect a deleted row. It holds m.mu for the whole
+// save so a concurrent clear() cannot delete the job while the save is in
+// flight. It must be called without holding m.mu.
+func (m *jobManager) persistTracked(job Job) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, tracked := m.jobs[job.ID]; !tracked {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return m.store.saveJob(ctx, m.root, job)
@@ -1028,17 +1085,32 @@ func (m *jobManager) clear(jobID string) error {
 		m.mu.Unlock()
 		return errors.New("cancel or finish the job before clearing it")
 	}
+	// A cancelled job keeps a live FFmpeg process and its runner goroutine
+	// until the encode actually stops. Removing the job before then would
+	// leave those goroutines writing to a deleted entry.
+	if m.runners[jobID] {
+		m.mu.Unlock()
+		return errors.New("this job is still stopping; try again in a moment")
+	}
 	for _, task := range job.Tasks {
+		if task.State == "running" {
+			m.mu.Unlock()
+			return errors.New("this job is still stopping; try again in a moment")
+		}
 		if task.UndoAvailable {
 			m.mu.Unlock()
 			return errors.New("undo or finalize recoverable review actions before clearing this job")
 		}
 	}
 	delete(m.jobs, jobID)
-	m.mu.Unlock()
+	m.cond.Broadcast()
+	// Keep the lock until the row is gone so a finishing encode goroutine
+	// (holding RLock in persistTracked) cannot race us and re-insert it.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return m.store.deleteJob(ctx, m.root, jobID)
+	err := m.store.deleteJob(ctx, m.root, jobID)
+	m.mu.Unlock()
+	return err
 }
 
 func (m *jobManager) deleteOriginal(jobID, taskID, expectedCleanupMode string) (Task, error) {

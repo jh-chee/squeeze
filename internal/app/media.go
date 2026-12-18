@@ -141,8 +141,8 @@ func parseRatio(raw string) float64 {
 	return math.Round((numerator/denominator)*100) / 100
 }
 
-func (s *Server) listFolders(relative string) ([]Folder, string, error) {
-	abs, clean, err := s.fs.resolve(relative)
+func listFolders(box *sandbox, relative string) ([]Folder, string, error) {
+	abs, clean, err := box.resolve(relative)
 	if err != nil {
 		return nil, "", err
 	}
@@ -163,9 +163,9 @@ func (s *Server) listFolders(relative string) ([]Folder, string, error) {
 	return folders, clean, nil
 }
 
-func (s *Server) scan(ctx context.Context, relative string, recursive bool) (ScanResult, error) {
+func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recursive bool) (ScanResult, error) {
 	startedAt := time.Now()
-	abs, clean, err := s.fs.resolve(relative)
+	abs, clean, err := box.resolve(relative)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -209,7 +209,7 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(s.fs.root, path)
+		rel, err := filepath.Rel(box.root, path)
 		if err != nil {
 			return err
 		}
@@ -220,7 +220,7 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 		return ScanResult{}, walkErr
 	}
 
-	index, err := s.store.mediaIndex(ctx, s.fs.root)
+	index, err := s.store.mediaIndex(ctx, box.root)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -323,7 +323,7 @@ func (s *Server) scan(ctx context.Context, relative string, recursive bool) (Sca
 	}
 	if err := s.store.saveScan(
 		ctx,
-		s.fs.root,
+		box.root,
 		clean,
 		recursive,
 		files,

@@ -23,6 +23,7 @@ import (
 
 type Server struct {
 	mu           sync.RWMutex
+	rootChange   sync.Mutex
 	fs           *sandbox
 	jobs         *jobManager
 	store        *libraryStore
@@ -109,6 +110,21 @@ func (s *Server) Root() string {
 	return s.fs.root
 }
 
+// current snapshots the active sandbox and job manager. Handlers must use it
+// instead of holding s.mu for the length of a request: streaming a video,
+// generating a thumbnail, or scanning a library can take minutes, and a media
+// root change waiting on the write lock would otherwise stall every request.
+func (s *Server) current() (*sandbox, *jobManager) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.fs, s.jobs
+}
+
+func (s *Server) currentJobs() (*jobManager, bool) {
+	_, jobs := s.current()
+	return jobs, jobs != nil
+}
+
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -158,12 +174,10 @@ func (s *Server) handleCleanupSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.mu.RLock()
 	recovery := RecoveryStatus{}
-	if s.jobs != nil {
-		recovery = s.jobs.recoveryStatus()
+	if jobs, ok := s.currentJobs(); ok {
+		recovery = jobs.recoveryStatus()
 	}
-	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":     settings.Mode,
 		"recovery": recovery,
@@ -186,13 +200,12 @@ func (s *Server) handleUpdateCleanupSettings(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleEmptyRecovery(w http.ResponseWriter, _ *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	result, err := s.jobs.emptyRecoveryFolder()
+	result, err := jobs.emptyRecoveryFolder()
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -284,13 +297,12 @@ func (s *Server) handleEstimate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.fs == nil {
+	fs, _ := s.current()
+	if fs == nil {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	folders, path, err := s.listFolders(r.URL.Query().Get("path"))
+	folders, path, err := listFolders(fs, r.URL.Query().Get("path"))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -315,15 +327,13 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	if s.fs == nil {
-		s.mu.RUnlock()
+	fs, _ := s.current()
+	if fs == nil {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	scannedRoot := s.fs.root
-	result, err := s.scan(r.Context(), request.Path, request.Recursive)
-	s.mu.RUnlock()
+	scannedRoot := fs.root
+	result, err := s.scan(r.Context(), fs, request.Path, request.Recursive)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -344,14 +354,13 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.fs == nil {
+	fs, _ := s.current()
+	if fs == nil {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
 	relative := r.URL.Query().Get("path")
-	abs, info, err := s.fs.isRegular(relative)
+	abs, info, err := fs.isRegular(relative)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -361,18 +370,8 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(
-			ctx,
-			"ffmpeg",
-			"-hide_banner", "-loglevel", "error", "-nostdin",
-			"-ss", "1", "-i", abs,
-			"-frames:v", "1",
-			"-vf", "scale=480:-2",
-			"-q:v", "4",
-			"-y", target,
-		)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			writeAPIError(w, http.StatusUnprocessableEntity, fmt.Errorf("generate thumbnail: %s", strings.TrimSpace(string(output))))
+		if err := renderThumbnail(ctx, abs, target); err != nil {
+			writeAPIError(w, http.StatusUnprocessableEntity, err)
 			return
 		}
 	}
@@ -380,15 +379,57 @@ func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, target)
 }
 
+// renderThumbnail writes the JPEG through a private temporary file so parallel
+// requests for the same video cannot serve a half-written frame.
+func renderThumbnail(ctx context.Context, source, target string) error {
+	scratch, err := os.CreateTemp(filepath.Dir(target), ".thumb-*.jpg")
+	if err != nil {
+		return fmt.Errorf("create thumbnail workspace: %w", err)
+	}
+	scratchName := scratch.Name()
+	scratch.Close()
+	defer os.Remove(scratchName)
+
+	// Seek a second in for a representative frame, but fall back to the first
+	// frame so clips shorter than a second still get a thumbnail.
+	var lastOutput string
+	for _, seek := range []string{"1", "0"} {
+		cmd := exec.CommandContext(
+			ctx,
+			"ffmpeg",
+			"-hide_banner", "-loglevel", "error", "-nostdin",
+			"-ss", seek, "-i", source,
+			"-frames:v", "1",
+			"-vf", "scale=480:-2",
+			"-q:v", "4",
+			"-y", scratchName,
+		)
+		output, err := cmd.CombinedOutput()
+		lastOutput = strings.TrimSpace(string(output))
+		if err != nil {
+			continue
+		}
+		if info, statErr := os.Stat(scratchName); statErr == nil && info.Size() > 0 {
+			if err := os.Rename(scratchName, target); err != nil {
+				return fmt.Errorf("store thumbnail: %w", err)
+			}
+			return nil
+		}
+	}
+	if lastOutput == "" {
+		lastOutput = "FFmpeg produced no frame"
+	}
+	return fmt.Errorf("generate thumbnail: %s", lastOutput)
+}
+
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.fs == nil {
+	fs, _ := s.current()
+	if fs == nil {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
 	relative := r.URL.Query().Get("path")
-	abs, info, err := s.fs.isRegular(relative)
+	abs, info, err := fs.isRegular(relative)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -413,13 +454,12 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.create(r.Context(), request)
+	job, err := jobs.create(r.Context(), request)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -428,13 +468,12 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"jobs": []Job{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.jobs.list()})
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs.list()})
 }
 
 func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {
@@ -445,13 +484,12 @@ func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.pause(r.PathValue("id"), request.StopAfterCurrent)
+	job, err := jobs.pause(r.PathValue("id"), request.StopAfterCurrent)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -460,13 +498,12 @@ func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResumeJob(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.resume(r.PathValue("id"))
+	job, err := jobs.resume(r.PathValue("id"))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -482,13 +519,12 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.cancel(r.PathValue("id"), request.TaskID)
+	job, err := jobs.cancel(r.PathValue("id"), request.TaskID)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -504,13 +540,12 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.retry(r.PathValue("id"), request.TaskID)
+	job, err := jobs.retry(r.PathValue("id"), request.TaskID)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -527,13 +562,12 @@ func (s *Server) handleReorderJob(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.reorder(r.PathValue("id"), request.TaskID, request.Direction)
+	job, err := jobs.reorder(r.PathValue("id"), request.TaskID, request.Direction)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -549,13 +583,12 @@ func (s *Server) handleJobConcurrency(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	job, err := s.jobs.setParallelism(r.PathValue("id"), request.Parallelism)
+	job, err := jobs.setParallelism(r.PathValue("id"), request.Parallelism)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -564,13 +597,12 @@ func (s *Server) handleJobConcurrency(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearJob(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
 		return
 	}
-	if err := s.jobs.clear(r.PathValue("id")); err != nil {
+	if err := jobs.clear(r.PathValue("id")); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -578,13 +610,12 @@ func (s *Server) handleClearJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
 	}
-	job, ok := s.jobs.get(r.PathValue("id"))
+	job, ok := jobs.get(r.PathValue("id"))
 	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
@@ -607,13 +638,12 @@ func (s *Server) handleDeleteOriginal(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, errors.New("explicit confirmation is required"))
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
 	}
-	task, err := s.jobs.deleteOriginal(request.JobID, request.TaskID, request.CleanupMode)
+	task, err := jobs.deleteOriginal(request.JobID, request.TaskID, request.CleanupMode)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -630,13 +660,12 @@ func (s *Server) handleKeepBoth(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
 	}
-	task, err := s.jobs.keepBoth(request.JobID, request.TaskID)
+	task, err := jobs.keepBoth(request.JobID, request.TaskID)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -659,13 +688,12 @@ func (s *Server) handleRejectCompressed(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadRequest, errors.New("explicit confirmation is required"))
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
 	}
-	task, err := s.jobs.rejectCompressed(request.JobID, request.TaskID, request.CleanupMode)
+	task, err := jobs.rejectCompressed(request.JobID, request.TaskID, request.CleanupMode)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
@@ -682,13 +710,12 @@ func (s *Server) handleUndoReview(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jobs == nil {
+	jobs, ok := s.currentJobs()
+	if !ok {
 		writeAPIError(w, http.StatusNotFound, errors.New("job not found"))
 		return
 	}
-	task, err := s.jobs.undoReview(request.JobID, request.TaskID)
+	task, err := jobs.undoReview(request.JobID, request.TaskID)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
