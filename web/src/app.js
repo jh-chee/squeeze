@@ -2044,23 +2044,26 @@ async function loadJobs(renderAfter = true) {
 
 let pollTimer;
 const ACTIVE_POLL_INTERVAL = 3000;
+// With no active job, keep checking slowly so a job queued from another tab
+// (or before this tab loaded its list) still starts the progress updates.
+const IDLE_POLL_INTERVAL = 15000;
 
-function pollJobs() {
+async function pollJobs() {
   clearTimeout(pollTimer);
-  if (state.compare) {
-    if (activeJobs().length) {
-      pollTimer = setTimeout(pollJobs, ACTIVE_POLL_INTERVAL);
+  if (!state.compare) {
+    const wasActive = activeJobs().length > 0;
+    await loadJobs(false);
+    if (
+      (wasActive || activeJobs().length) &&
+      !state.compare &&
+      (state.view === "queue" || state.view === "review")
+    ) {
+      render();
     }
-    return;
   }
-  if (!activeJobs().length) {
-    return;
-  }
-  loadJobs(state.view === "queue" || state.view === "review").finally(() => {
-    if (activeJobs().length) {
-      pollTimer = setTimeout(pollJobs, ACTIVE_POLL_INTERVAL);
-    }
-  });
+  // A call made while this one waited set its own timer; keep a single loop.
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollJobs, activeJobs().length ? ACTIVE_POLL_INTERVAL : IDLE_POLL_INTERVAL);
 }
 
 function findReview(jobId, taskId) {
