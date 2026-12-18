@@ -54,6 +54,7 @@ type Task struct {
 	RecycledPath    string     `json:"recycledPath,omitempty"`
 	UndoAvailable   bool       `json:"undoAvailable"`
 	CleanupMode     string     `json:"cleanupMode,omitempty"`
+	OutputGrew      bool       `json:"outputGrew,omitempty"`
 }
 
 type Job struct {
@@ -464,6 +465,7 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 		return
 	}
 	duration := video.Duration
+	inputBytes := inputInfo.Size()
 	m.mu.Lock()
 	if _, current := m.trackedTask(jobID, index); current != nil {
 		current.Duration = duration
@@ -500,11 +502,28 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 		return
 	}
 
+	var progress float64
+	var grewBytes int64
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
 		key, value, ok := strings.Cut(scanner.Text(), "=")
 		if !ok {
 			continue
+		}
+		switch key {
+		case "out_time_ms":
+			microseconds, _ := strconv.ParseFloat(value, 64)
+			if duration > 0 {
+				progress = min(0.995, microseconds/(duration*1_000_000))
+			}
+		case "total_size":
+			// Once the partial output is bigger than the source, the encode
+			// cannot save space, so stop FFmpeg instead of finishing it.
+			written, _ := strconv.ParseInt(value, 10, 64)
+			if grewBytes == 0 && written > inputBytes {
+				grewBytes = written
+				_ = cmd.Process.Kill()
+			}
 		}
 		m.mu.Lock()
 		_, current := m.trackedTask(jobID, index)
@@ -516,16 +535,18 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 		}
 		switch key {
 		case "out_time_ms":
-			microseconds, _ := strconv.ParseFloat(value, 64)
-			if duration > 0 {
-				current.Progress = min(0.995, microseconds/(duration*1_000_000))
-			}
+			current.Progress = progress
 		case "speed":
 			current.Speed = value
 		}
 		m.mu.Unlock()
 	}
 	waitErr := cmd.Wait()
+	if grewBytes > 0 {
+		_ = os.Remove(outputAbs)
+		m.growTask(jobID, index, taskID, inputPath, settings, grewBytes, inputBytes, progress)
+		return
+	}
 	if waitErr != nil {
 		_ = os.Remove(outputAbs)
 		message := strings.TrimSpace(stderr.String())
@@ -543,6 +564,11 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 	if err != nil || outputInfo.Size() == 0 {
 		_ = os.Remove(outputAbs)
 		m.failTask(jobID, index, taskID, errors.New("FFmpeg exited without a valid output"))
+		return
+	}
+	if outputInfo.Size() > inputBytes {
+		_ = os.Remove(outputAbs)
+		m.growTask(jobID, index, taskID, inputPath, settings, outputInfo.Size(), inputBytes, 1)
 		return
 	}
 
@@ -625,6 +651,37 @@ func (m *jobManager) failTask(jobID string, index int, taskID string, err error)
 	m.cond.Broadcast()
 	m.mu.Unlock()
 	_ = m.persistTracked(snapshot)
+}
+
+// growTask fails a task whose output became bigger than its source and marks
+// the source in the media index so the library can flag it next time.
+func (m *jobManager) growTask(
+	jobID string,
+	index int,
+	taskID string,
+	inputPath string,
+	settings CompressionSettings,
+	outputBytes int64,
+	inputBytes int64,
+	progress float64,
+) {
+	note := fmt.Sprintf("%s quality %d made it bigger than the original", settings.VideoEncoder, settings.CRF)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = m.store.markOutputGrew(ctx, m.root, inputPath, note)
+	cancel()
+	m.mu.Lock()
+	if _, task := m.trackedTask(jobID, index); task != nil {
+		task.OutputGrew = true
+	}
+	m.mu.Unlock()
+	m.failTask(jobID, index, taskID, fmt.Errorf(
+		"stopped at %.0f%%: output reached %s, bigger than the %s original with %s quality %d; partial output deleted",
+		progress*100,
+		formatByteCount(uint64(outputBytes)),
+		formatByteCount(uint64(inputBytes)),
+		settings.VideoEncoder,
+		settings.CRF,
+	))
 }
 
 func (m *jobManager) cancelTask(jobID string, index int, taskID string) {
@@ -958,6 +1015,7 @@ func (m *jobManager) retry(jobID, taskID string) (Job, error) {
 				continue
 			}
 			task.Error = ""
+			task.OutputGrew = false
 			task.Progress = 0
 			task.Speed = ""
 			task.StartedAt = nil

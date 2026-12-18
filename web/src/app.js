@@ -18,6 +18,7 @@ const EMPTY_FILTERS = Object.freeze({
   excludePattern: "",
   indexStatus: "",
   excludeOutputs: true,
+  hideOutputGrew: false,
 });
 
 const state = {
@@ -461,6 +462,7 @@ function filteredVideos() {
     if (!matchesPattern(video.name, filters.includePattern)) return false;
     if (filters.excludePattern && matchesPattern(video.name, filters.excludePattern)) return false;
     if (filters.indexStatus && video.indexStatus !== filters.indexStatus) return false;
+    if (filters.hideOutputGrew && video.outputGrewAt) return false;
     if (filters.excludeOutputs && state.settings.postfix && filenameStem.endsWith(state.settings.postfix)) {
       return false;
     }
@@ -717,6 +719,10 @@ function advancedFilters() {
           <input type="checkbox" data-filter="excludeOutputs" ${state.filters.excludeOutputs ? "checked" : ""} />
           <span>Hide files ending in ${escapeHTML(state.settings.postfix || "the output postfix")}</span>
         </label>
+        <label class="filter-check">
+          <input type="checkbox" data-filter="hideOutputGrew" ${state.filters.hideOutputGrew ? "checked" : ""} />
+          <span>Hide files that grew when compressed</span>
+        </label>
       </div>
       <div class="filter-presets">
         <label>
@@ -803,6 +809,7 @@ function videoCard(video, index) {
         <span class="play">${icons.play}</span>
         <span class="duration">${formatDuration(video.duration)}</span>
         <span class="codec">${escapeHTML(video.codec || "video")}</span>
+        ${grewBadge(video)}
       </button>
       <div class="card-body" data-action="toggle-video" data-path="${escapeHTML(video.path)}">
         <label class="card-check check-row">
@@ -830,6 +837,12 @@ function videoCard(video, index) {
   `;
 }
 
+function grewBadge(video) {
+  if (!video.outputGrewAt) return "";
+  const when = new Date(video.outputGrewAt).toLocaleDateString();
+  return `<span class="grew-badge" title="${escapeHTML(`${video.outputGrewNote} (${when})`)}">Grew last time</span>`;
+}
+
 function videoTableRow(video) {
   const checked = state.selected.has(video.path);
   const intensity = storageIntensity(video.bytesPerSecond);
@@ -848,6 +861,7 @@ function videoTableRow(video) {
             <strong>${escapeHTML(video.name)}</strong>
             <small>${escapeHTML(video.directory === "." ? "Root folder" : video.directory)}</small>
           </span>
+          ${grewBadge(video)}
         </button>
       </td>
       <td class="numeric"><strong>${formatBytes(video.size)}</strong></td>
@@ -1857,11 +1871,32 @@ async function clearJob(jobID) {
   }
 }
 
+// Flags library videos whose encode grew past the source without waiting for
+// a rescan; the server keeps the same mark in its media index.
+function markGrownVideos() {
+  const grown = new Map();
+  for (const job of state.jobs) {
+    for (const task of job.tasks) {
+      if (task.outputGrew) grown.set(task.inputPath, job.settings);
+    }
+  }
+  let changed = false;
+  for (const video of state.videos) {
+    const settings = grown.get(video.path);
+    if (!settings || video.outputGrewAt) continue;
+    video.outputGrewAt = new Date().toISOString();
+    video.outputGrewNote = `${settings.videoEncoder} quality ${settings.crf} made it bigger than the original`;
+    changed = true;
+  }
+  if (changed) saveLibraryCache();
+}
+
 async function loadJobs(renderAfter = true) {
   try {
     const previous = new Map(state.jobs.map((job) => [job.id, job]));
     const data = await api("/api/jobs");
     state.jobs = data.jobs;
+    markGrownVideos();
     for (const job of state.jobs) {
       const old = previous.get(job.id);
       if (

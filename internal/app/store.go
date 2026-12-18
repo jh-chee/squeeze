@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 const (
 	cleanupModeRecovery  = "recovery"
@@ -172,8 +172,37 @@ func (s *libraryStore) migrate(ctx context.Context) error {
 		}
 		version = 6
 	}
+	if version == 6 {
+		if err := s.applyMigrationSeven(ctx); err != nil {
+			return err
+		}
+		version = 7
+	}
 	if version != currentSchemaVersion {
 		return fmt.Errorf("library database migration stopped at schema %d", version)
+	}
+	return nil
+}
+
+func (s *libraryStore) applyMigrationSeven(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin schema migration: %w", err)
+	}
+	defer tx.Rollback()
+	for _, statement := range []string{
+		`ALTER TABLE media_files ADD COLUMN output_grew_at INTEGER`,
+		`ALTER TABLE media_files ADD COLUMN output_grew_note TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply schema migration 7: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(7, ?)`, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("record schema migration 7: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema migration 7: %w", err)
 	}
 	return nil
 }
@@ -522,7 +551,7 @@ func (s *libraryStore) mediaIndex(ctx context.Context, root string) (map[string]
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.relative_path, m.name, m.directory, m.size, m.duration,
 		       m.bytes_per_second, m.width, m.height, m.codec, m.bitrate, m.fps,
-		       m.modified_at
+		       m.modified_at, m.output_grew_at, m.output_grew_note
 		FROM media_files m
 		JOIN folders f ON f.id = m.folder_id
 		WHERE f.canonical_path = ? AND m.present = 1 AND m.probe_error = ''
@@ -535,6 +564,7 @@ func (s *libraryStore) mediaIndex(ctx context.Context, root string) (map[string]
 	for rows.Next() {
 		var video Video
 		var modifiedNanos int64
+		var grewAt sql.NullInt64
 		if err := rows.Scan(
 			&video.Path,
 			&video.Name,
@@ -548,10 +578,16 @@ func (s *libraryStore) mediaIndex(ctx context.Context, root string) (map[string]
 			&video.Bitrate,
 			&video.FPS,
 			&modifiedNanos,
+			&grewAt,
+			&video.OutputGrewNote,
 		); err != nil {
 			return nil, fmt.Errorf("read media index: %w", err)
 		}
 		video.ModifiedAt = time.Unix(0, modifiedNanos)
+		if grewAt.Valid {
+			at := time.UnixMilli(grewAt.Int64)
+			video.OutputGrewAt = &at
+		}
 		index[video.Path] = video
 	}
 	if err := rows.Err(); err != nil {
@@ -632,6 +668,12 @@ func (s *libraryStore) saveScan(
 				modified_at = excluded.modified_at,
 				present = 1,
 				probe_error = excluded.probe_error,
+				output_grew_at = CASE
+					WHEN media_files.size = excluded.size AND media_files.modified_at = excluded.modified_at
+					THEN media_files.output_grew_at END,
+				output_grew_note = CASE
+					WHEN media_files.size = excluded.size AND media_files.modified_at = excluded.modified_at
+					THEN media_files.output_grew_note ELSE '' END,
 				last_seen_at = excluded.last_seen_at,
 				last_probed_at = COALESCE(excluded.last_probed_at, media_files.last_probed_at)
 		`,
@@ -690,6 +732,19 @@ func (s *libraryStore) saveScan(
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit indexed scan: %w", err)
+	}
+	return nil
+}
+
+// markOutputGrew records that compressing a file made it bigger. A later scan
+// clears the mark if the file's size or modification time changes.
+func (s *libraryStore) markOutputGrew(ctx context.Context, root, relativePath, note string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE media_files SET output_grew_at = ?, output_grew_note = ?
+		WHERE folder_id = (SELECT id FROM folders WHERE canonical_path = ?) AND relative_path = ?
+	`, time.Now().UnixMilli(), note, root, relativePath)
+	if err != nil {
+		return fmt.Errorf("mark output grew: %w", err)
 	}
 	return nil
 }

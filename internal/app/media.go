@@ -23,19 +23,21 @@ type Folder struct {
 }
 
 type Video struct {
-	Path           string    `json:"path"`
-	Name           string    `json:"name"`
-	Directory      string    `json:"directory"`
-	Size           int64     `json:"size"`
-	Duration       float64   `json:"duration"`
-	BytesPerSecond float64   `json:"bytesPerSecond"`
-	Width          int       `json:"width"`
-	Height         int       `json:"height"`
-	Codec          string    `json:"codec"`
-	Bitrate        int64     `json:"bitrate"`
-	FPS            float64   `json:"fps"`
-	ModifiedAt     time.Time `json:"modifiedAt"`
-	IndexStatus    string    `json:"indexStatus,omitempty"`
+	Path           string     `json:"path"`
+	Name           string     `json:"name"`
+	Directory      string     `json:"directory"`
+	Size           int64      `json:"size"`
+	Duration       float64    `json:"duration"`
+	BytesPerSecond float64    `json:"bytesPerSecond"`
+	Width          int        `json:"width"`
+	Height         int        `json:"height"`
+	Codec          string     `json:"codec"`
+	Bitrate        int64      `json:"bitrate"`
+	FPS            float64    `json:"fps"`
+	ModifiedAt     time.Time  `json:"modifiedAt"`
+	IndexStatus    string     `json:"indexStatus,omitempty"`
+	OutputGrewAt   *time.Time `json:"outputGrewAt,omitempty"`
+	OutputGrewNote string     `json:"outputGrewNote,omitempty"`
 }
 
 type ScanResult struct {

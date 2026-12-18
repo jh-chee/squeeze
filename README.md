@@ -18,6 +18,8 @@ The prototype already supports:
 - detected H.264/H.265 software and GPU encoders with encoder-specific quality controls
 - CRF/quality, preset, audio, output-size, container, and postfix settings
 - live per-file progress and batch savings
+- encodes stop as soon as the output grows past the original; the source is
+  flagged "Grew last time" in the library, with a filter to hide such files
 - sample-based size/time estimates with confidence ranges and cache reuse
 - a persistent queue with pause, stop-after-current, cancel, retry, reorder,
   concurrency, restart recovery, and disk-space preflight
