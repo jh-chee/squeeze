@@ -208,3 +208,75 @@ func mustQuote(t *testing.T, value string) string {
 	}
 	return string(encoded)
 }
+
+// A second job queued while the first is encoding must wait for it instead of
+// running alongside it.
+func TestJobsRunInQueueOrder(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	root := t.TempDir()
+	for _, name := range []string{"first.mp4", "second.mp4"} {
+		videoFixture(t, filepath.Join(root, name), "6", "1280x720")
+	}
+	store, err := openLibraryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.touchFolder(t.Context(), root, root); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := newSandbox(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byID, err := discoverEncoders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newJobManager(fs, byID, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.shutdown()
+
+	settings := CompressionSettings{
+		CRF: 30, VideoEncoder: "libx264", Preset: "veryfast",
+		Audio: "none", Container: "mp4", Postfix: "_squeezed",
+		Mode: "sequential", Parallelism: 1,
+	}
+	first, err := manager.create(t.Context(), JobRequest{Paths: []string{"first.mp4"}, Settings: settings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.create(t.Context(), JobRequest{Paths: []string{"second.mp4"}, Settings: settings})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sawFirstRunning := false
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		a, _ := manager.get(first.ID)
+		b, _ := manager.get(second.ID)
+		firstDone := a.Tasks[0].State == "completed"
+		if a.Tasks[0].State == "running" {
+			sawFirstRunning = true
+		}
+		if !firstDone && b.Tasks[0].State != "queued" {
+			t.Fatalf("second job started while the first was %s", a.Tasks[0].State)
+		}
+		if b.Tasks[0].State == "completed" {
+			if !sawFirstRunning {
+				t.Fatal("never observed the first job running")
+			}
+			return
+		}
+		if b.Tasks[0].State == "failed" || a.Tasks[0].State == "failed" {
+			t.Fatalf("encode failed: %q %q", a.Tasks[0].Error, b.Tasks[0].Error)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("jobs did not finish in time")
+}

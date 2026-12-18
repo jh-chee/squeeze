@@ -313,9 +313,6 @@ func (m *jobManager) run(jobID string) {
 		return
 	}
 	m.runners[jobID] = true
-	if !job.Paused {
-		job.Status = "running"
-	}
 	snapshot := cloneJob(job)
 	m.mu.Unlock()
 	_ = m.persistTracked(snapshot)
@@ -349,6 +346,7 @@ func (m *jobManager) run(jobID string) {
 			if running == 0 {
 				delete(m.runners, jobID)
 				snapshot = cloneJob(job)
+				m.cond.Broadcast()
 				m.mu.Unlock()
 				_ = m.persistTracked(snapshot)
 				return
@@ -366,6 +364,14 @@ func (m *jobManager) run(jobID string) {
 				m.mu.Unlock()
 				_ = m.persistTracked(snapshot)
 				continue
+			}
+			m.cond.Wait()
+			m.mu.Unlock()
+			continue
+		}
+		if queuedIndex >= 0 && m.earlierJobActive(job) {
+			if running == 0 {
+				job.Status = "queued"
 			}
 			m.cond.Wait()
 			m.mu.Unlock()
@@ -413,6 +419,7 @@ func (m *jobManager) run(jobID string) {
 			m.recalculate(job)
 			delete(m.runners, jobID)
 			snapshot = cloneJob(job)
+			m.cond.Broadcast()
 			m.mu.Unlock()
 			_ = m.persistTracked(snapshot)
 			return
@@ -420,6 +427,21 @@ func (m *jobManager) run(jobID string) {
 		m.cond.Wait()
 		m.mu.Unlock()
 	}
+}
+
+// earlierJobActive reports whether a job queued before job still has work, so
+// jobs run one after another in queue order instead of all at once. Paused,
+// finished and cancelled jobs do not hold the queue. Callers must hold m.mu.
+func (m *jobManager) earlierJobActive(job *Job) bool {
+	for _, other := range m.jobs {
+		if other.ID == job.ID || other.Paused || (other.Status != "queued" && other.Status != "running") {
+			continue
+		}
+		if other.CreatedAt.Before(job.CreatedAt) || (other.CreatedAt.Equal(job.CreatedAt) && other.ID < job.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 // trackedTask returns the job and the task at index while the job is still
