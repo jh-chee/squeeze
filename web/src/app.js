@@ -46,6 +46,7 @@ const state = {
   savingCleanupMode: false,
   emptyingRecovery: false,
   libraryVisibleCount: LIBRARY_PAGE_SIZE,
+  historyDaysToggled: new Set(),
   scanning: false,
   picking: false,
   settingRoot: false,
@@ -395,7 +396,11 @@ function render() {
         : state.view === "queue"
           ? queueView()
           : reviewView();
+  // Polling re-renders the page; keep the history panel where the user left it.
+  const historyScroll = document.querySelector(".history-scroll")?.scrollTop ?? 0;
   app.innerHTML = shell(content);
+  const historyPanel = document.querySelector(".history-scroll");
+  if (historyPanel) historyPanel.scrollTop = historyScroll;
   if (state.view === "library") {
     requestAnimationFrame(setupLibraryInfiniteScroll);
   }
@@ -1387,7 +1392,7 @@ function reviewView() {
             ? `<div class="empty-state compact"><div class="empty-orbit">${icons.check}<i></i></div><h2>Everything is reviewed.</h2><p>Recoverable actions remain available in the history below.</p></div>`
             : `<div class="empty-state compact"><div class="empty-orbit">${icons.review}<i></i></div><h2>Nothing to compare yet.</h2><p>Completed encodes will appear here with both versions ready to inspect.</p><button class="button primary" data-view="queue">View queue</button></div>`
       }
-      ${history.length ? `<section class="review-history"><header><p class="eyebrow">Review history</p><h2>Recent decisions</h2></header>${history.map(reviewHistoryRow).join("")}</section>` : ""}
+      ${history.length ? reviewHistory(history) : ""}
     </section>
   `;
 }
@@ -1431,6 +1436,117 @@ function cleanupSettingsPanel(pending, history) {
   `;
 }
 
+function historyDayKey(task) {
+  const date = new Date(task.reviewedAt || task.jobCreatedAt);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function historyDaysAgo(key) {
+  const [year, month, day] = key.split("-").map(Number);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Math.round((today - new Date(year, month - 1, day)) / 86_400_000);
+}
+
+function historyDayLabel(key) {
+  const [year, month, day] = key.split("-").map(Number);
+  const daysAgo = historyDaysAgo(key);
+  if (daysAgo === 0) return "Today";
+  if (daysAgo === 1) return "Yesterday";
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    ...(year === new Date().getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+
+function historyMonthLabel(key) {
+  const [year, month] = key.split("-").map(Number);
+  const date = new Date(year, month - 1, 1);
+  const today = new Date();
+  if (year === today.getFullYear() && month === today.getMonth() + 1) {
+    return `Earlier in ${date.toLocaleDateString(undefined, { month: "long" })}`;
+  }
+  return date.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+}
+
+// Bytes a decision actually freed: approving removes the original, so the
+// saving counts; keeping both or rejecting leaves the source size unchanged.
+function freedBytes(task) {
+  return task.reviewDecision === "approved" ? Math.max(0, task.savedBytes) : 0;
+}
+
+// Groups history (newest first) into day groups for the last week and month
+// groups, each holding its days, for anything older.
+function historyGroups(history) {
+  const groups = [];
+  for (const task of history) {
+    const dayKey = historyDayKey(task);
+    const recent = historyDaysAgo(dayKey) < 7;
+    const key = recent ? dayKey : dayKey.slice(0, 7);
+    let group = groups.at(-1);
+    if (group?.key !== key) {
+      group = { key, month: !recent, tasks: [], days: [] };
+      groups.push(group);
+    }
+    group.tasks.push(task);
+    if (group.month) {
+      if (group.days.at(-1)?.key !== dayKey) group.days.push({ key: dayKey, month: false, tasks: [] });
+      group.days.at(-1).tasks.push(task);
+    }
+  }
+  return groups;
+}
+
+function historyGroupOpen(group, defaultOpen) {
+  return defaultOpen !== state.historyDaysToggled.has(group.key);
+}
+
+function historyGroupHead(group, open) {
+  const count = group.tasks.length;
+  const freed = group.tasks.reduce((sum, task) => sum + freedBytes(task), 0);
+  const undoable = group.tasks.filter((task) => task.undoAvailable).length;
+  return `
+    <button class="history-day-head ${group.month ? "month" : ""}" data-action="toggle-history-day" data-day="${group.key}" aria-expanded="${open}">
+      <span class="history-chevron">${icons.chevron}</span>
+      <strong>${escapeHTML(group.month ? historyMonthLabel(group.key) : historyDayLabel(group.key))}</strong>
+      <span>${count} decision${count === 1 ? "" : "s"}</span>
+      ${undoable ? `<span class="history-undoable">${undoable} undoable</span>` : ""}
+      ${freed ? `<em>${formatBytes(freed)} freed</em>` : `<em class="none">Nothing freed</em>`}
+    </button>`;
+}
+
+function historyGroup(group, defaultOpen) {
+  const open = historyGroupOpen(group, defaultOpen);
+  const body = !open
+    ? ""
+    : group.month
+      ? group.days.map((day) => historyGroup(day, false)).join("")
+      : group.tasks.map(reviewHistoryRow).join("");
+  return `
+    <div class="history-day ${group.month ? "history-month" : ""} ${open ? "open" : ""}">
+      ${historyGroupHead(group, open)}
+      ${body}
+    </div>`;
+}
+
+function reviewHistory(history) {
+  const totalFreed = history.reduce((sum, task) => sum + freedBytes(task), 0);
+  const groups = historyGroups(history);
+  return `
+    <section class="review-history">
+      <header>
+        <div><p class="eyebrow">Review history</p><h2>Recent decisions</h2></div>
+        <small>${history.length} decision${history.length === 1 ? "" : "s"} · ${formatBytes(totalFreed)} freed</small>
+      </header>
+      <div class="history-scroll">
+        ${groups.map((group, index) => historyGroup(group, index === 0 && !group.month)).join("")}
+      </div>
+    </section>
+  `;
+}
+
 function reviewHistoryRow(task) {
   const permanentlyDeleted =
     task.cleanupMode === "permanent" || task.cleanupMode === "recovery_purged";
@@ -1446,7 +1562,7 @@ function reviewHistoryRow(task) {
   return `
     <article>
       <div><strong>${escapeHTML(task.name)}</strong><small>${escapeHTML(labels)}</small></div>
-      <time>${task.reviewedAt ? new Date(task.reviewedAt).toLocaleString() : "Reviewed"}</time>
+      <time>${task.reviewedAt ? new Date(task.reviewedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Reviewed"}</time>
       ${
         task.undoAvailable
           ? `<button class="button quiet" data-action="undo-review" data-job="${task.jobId}" data-task="${task.id}">Undo & restore</button>`
@@ -2172,6 +2288,13 @@ app.addEventListener("click", async (event) => {
   }
   if (action === "estimate") await estimateSelectedVideo();
   if (action === "load-more-videos") loadMoreLibraryVideos();
+  if (action === "toggle-history-day") {
+    const day = actionButton.dataset.day;
+    state.historyDaysToggled.has(day)
+      ? state.historyDaysToggled.delete(day)
+      : state.historyDaysToggled.add(day);
+    render();
+  }
   if (action === "select-video") {
     const path = actionButton.dataset.path;
     actionButton.checked ? state.selected.add(path) : state.selected.delete(path);
