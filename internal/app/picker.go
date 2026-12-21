@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 var errPickerCancelled = errors.New("folder selection cancelled")
@@ -130,9 +133,13 @@ func pickFolder() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	output, err := command.CombinedOutput()
+	output, err := command.Output()
 	if err != nil {
-		message := strings.TrimSpace(string(output))
+		var message string
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			message = strings.TrimSpace(string(exitErr.Stderr))
+		}
 		if message == "" || strings.Contains(strings.ToLower(message), "cancel") {
 			return "", errPickerCancelled
 		}
@@ -189,9 +196,63 @@ func folderPickerCommand() (*exec.Cmd, error) {
 	}
 }
 
+// windowsFolderPickerScript opens the Explorer-style "Select Folder" dialog
+// (IFileOpenDialog with FOS_PICKFOLDERS) instead of the old BrowseForFolder tree.
+const windowsFolderPickerScript = `$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SqueezeFolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialog {}
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IFileDialog {
+    [PreserveSig] int Show(IntPtr owner);
+    void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex(); void Advise(); void Unadvise();
+    void SetOptions(uint options);
+    void GetOptions(out uint options);
+    void SetDefaultFolder(); void SetFolder(); void GetFolder(); void GetCurrentSelection(); void SetFileName(); void GetFileName();
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+    void SetOkButtonLabel(); void SetFileNameLabel();
+    void GetResult(out IShellItem item);
+  }
+  [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IShellItem {
+    void BindToHandler(); void GetParent();
+    void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+  }
+  public static string Pick(string title) {
+    var dialog = (IFileDialog)new FileOpenDialog();
+    uint options;
+    dialog.GetOptions(out options);
+    dialog.SetOptions(options | 0x20 | 0x40);
+    dialog.SetTitle(title);
+    if (dialog.Show(IntPtr.Zero) != 0) return null;
+    IShellItem item;
+    dialog.GetResult(out item);
+    string path;
+    item.GetDisplayName(0x80058000, out path);
+    return path;
+  }
+}
+'@
+$path = [SqueezeFolderPicker]::Pick('Choose a media folder for Squeeze')
+if ($path) { [Console]::Write($path) } else { exit 1 }
+`
+
 func windowsFolderPicker(powerShell string) *exec.Cmd {
-	script := `$shell = New-Object -ComObject Shell.Application; $folder = $shell.BrowseForFolder(0, 'Choose a media folder for Squeeze', 0, 0); if ($null -ne $folder) { [Console]::Write($folder.Self.Path) } else { exit 1 }`
-	return exec.Command(powerShell, "-NoProfile", "-STA", "-Command", script)
+	return exec.Command(powerShell, "-NoProfile", "-STA", "-EncodedCommand", encodePowerShell(windowsFolderPickerScript))
+}
+
+// encodePowerShell returns the base64 UTF-16LE form -EncodedCommand expects,
+// so the script reaches PowerShell without command-line quoting.
+func encodePowerShell(script string) string {
+	units := utf16.Encode([]rune(script))
+	raw := make([]byte, 2*len(units))
+	for i, unit := range units {
+		binary.LittleEndian.PutUint16(raw[2*i:], unit)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }
 
 func isWSL() bool {
