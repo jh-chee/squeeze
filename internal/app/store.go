@@ -96,8 +96,7 @@ func openLibraryStore(dataDir string) (*libraryStore, error) {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 	databasePath := filepath.Join(absolute, "squeeze.db")
-	databaseURL := (&url.URL{Scheme: "file", Path: databasePath}).String()
-	dsn := databaseURL + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_time_format=sqlite"
+	dsn := sqliteURL(databasePath) + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_time_format=sqlite"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open library database: %w", err)
@@ -115,6 +114,19 @@ func openLibraryStore(dataDir string) (*libraryStore, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// sqliteURL turns a database path into the file: URI the driver expects.
+// A Windows path needs forward slashes and a leading slash (file:///C:/...);
+// as-is its drive letter is read as the URI authority and the open fails.
+func sqliteURL(path string) string {
+	if looksLikeWindowsPath(path) {
+		path = strings.ReplaceAll(path, `\`, "/")
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
 func (s *libraryStore) Close() error {
