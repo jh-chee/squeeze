@@ -129,6 +129,121 @@ func probeVideo(ctx context.Context, abs, relative string, info os.FileInfo) (Vi
 	}, nil
 }
 
+// MediaInfo is the full ffprobe view of one file, read on demand for the
+// details panel; the library index keeps only the fields it sorts and filters on.
+type MediaInfo struct {
+	Format   string        `json:"format"`
+	Duration float64       `json:"duration"`
+	Size     int64         `json:"size"`
+	Bitrate  int64         `json:"bitrate"`
+	Streams  []MediaStream `json:"streams"`
+}
+
+type MediaStream struct {
+	Index         int     `json:"index"`
+	Type          string  `json:"type"`
+	Codec         string  `json:"codec"`
+	CodecLong     string  `json:"codecLong,omitempty"`
+	Profile       string  `json:"profile,omitempty"`
+	Tag           string  `json:"tag,omitempty"`
+	Bitrate       int64   `json:"bitrate,omitempty"`
+	Language      string  `json:"language,omitempty"`
+	Title         string  `json:"title,omitempty"`
+	Width         int     `json:"width,omitempty"`
+	Height        int     `json:"height,omitempty"`
+	FPS           float64 `json:"fps,omitempty"`
+	PixelFormat   string  `json:"pixelFormat,omitempty"`
+	BitDepth      int     `json:"bitDepth,omitempty"`
+	ColorSpace    string  `json:"colorSpace,omitempty"`
+	ColorTransfer string  `json:"colorTransfer,omitempty"`
+	ColorPrims    string  `json:"colorPrimaries,omitempty"`
+	SampleRate    int     `json:"sampleRate,omitempty"`
+	Channels      int     `json:"channels,omitempty"`
+	ChannelLayout string  `json:"channelLayout,omitempty"`
+}
+
+func probeMediaInfo(ctx context.Context, abs string) (MediaInfo, error) {
+	output, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", abs).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return MediaInfo{}, fmt.Errorf("ffprobe: %s", strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return MediaInfo{}, fmt.Errorf("ffprobe: %w", err)
+	}
+	var data struct {
+		Streams []struct {
+			Index            int               `json:"index"`
+			CodecType        string            `json:"codec_type"`
+			CodecName        string            `json:"codec_name"`
+			CodecLongName    string            `json:"codec_long_name"`
+			Profile          string            `json:"profile"`
+			CodecTagString   string            `json:"codec_tag_string"`
+			BitRate          string            `json:"bit_rate"`
+			Width            int               `json:"width"`
+			Height           int               `json:"height"`
+			AvgFrameRate     string            `json:"avg_frame_rate"`
+			PixFmt           string            `json:"pix_fmt"`
+			BitsPerRawSample string            `json:"bits_per_raw_sample"`
+			ColorSpace       string            `json:"color_space"`
+			ColorTransfer    string            `json:"color_transfer"`
+			ColorPrimaries   string            `json:"color_primaries"`
+			SampleRate       string            `json:"sample_rate"`
+			Channels         int               `json:"channels"`
+			ChannelLayout    string            `json:"channel_layout"`
+			Tags             map[string]string `json:"tags"`
+		} `json:"streams"`
+		Format struct {
+			FormatLongName string `json:"format_long_name"`
+			Duration       string `json:"duration"`
+			Size           string `json:"size"`
+			BitRate        string `json:"bit_rate"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(output, &data); err != nil {
+		return MediaInfo{}, fmt.Errorf("decode ffprobe output: %w", err)
+	}
+	info := MediaInfo{Format: data.Format.FormatLongName, Streams: make([]MediaStream, 0, len(data.Streams))}
+	info.Duration, _ = strconv.ParseFloat(data.Format.Duration, 64)
+	info.Size, _ = strconv.ParseInt(data.Format.Size, 10, 64)
+	info.Bitrate, _ = strconv.ParseInt(data.Format.BitRate, 10, 64)
+	for _, raw := range data.Streams {
+		stream := MediaStream{
+			Index:         raw.Index,
+			Type:          raw.CodecType,
+			Codec:         raw.CodecName,
+			CodecLong:     raw.CodecLongName,
+			Profile:       raw.Profile,
+			Language:      raw.Tags["language"],
+			Title:         raw.Tags["title"],
+			Width:         raw.Width,
+			Height:        raw.Height,
+			PixelFormat:   raw.PixFmt,
+			ColorSpace:    raw.ColorSpace,
+			ColorTransfer: raw.ColorTransfer,
+			ColorPrims:    raw.ColorPrimaries,
+			Channels:      raw.Channels,
+			ChannelLayout: raw.ChannelLayout,
+		}
+		// MP4 reports codec tags such as "avc1"; Matroska reports "[0][0][0][0]".
+		if !strings.HasPrefix(raw.CodecTagString, "[") {
+			stream.Tag = raw.CodecTagString
+		}
+		// Matroska stores per-stream bitrate only in the BPS tag.
+		stream.Bitrate, _ = strconv.ParseInt(raw.BitRate, 10, 64)
+		if stream.Bitrate == 0 {
+			stream.Bitrate, _ = strconv.ParseInt(raw.Tags["BPS"], 10, 64)
+		}
+		stream.BitDepth, _ = strconv.Atoi(raw.BitsPerRawSample)
+		stream.SampleRate, _ = strconv.Atoi(raw.SampleRate)
+		if raw.CodecType == "video" {
+			stream.FPS = parseRatio(raw.AvgFrameRate)
+		}
+		info.Streams = append(info.Streams, stream)
+	}
+	return info, nil
+}
+
 func parseRatio(raw string) float64 {
 	parts := strings.Split(raw, "/")
 	if len(parts) != 2 {

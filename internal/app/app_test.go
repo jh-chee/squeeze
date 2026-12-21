@@ -258,6 +258,19 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 	if warmScan.Probed != 0 || warmScan.Reused != 3 {
 		t.Fatalf("unchanged videos were not reused from the index: %#v", warmScan)
 	}
+
+	var mediaInfo MediaInfo
+	getJSON(t, handler, "/api/media-info?path=nested/sample.mp4", &mediaInfo)
+	if mediaInfo.Bitrate <= 0 || len(mediaInfo.Streams) != 2 {
+		t.Fatalf("unexpected media info: %#v", mediaInfo)
+	}
+	videoStream, audioStream := mediaInfo.Streams[0], mediaInfo.Streams[1]
+	if videoStream.Type != "video" || videoStream.Codec != "h264" || videoStream.Tag != "avc1" || videoStream.Width != 320 || videoStream.FPS != 24 {
+		t.Fatalf("unexpected video stream info: %#v", videoStream)
+	}
+	if audioStream.Type != "audio" || audioStream.Codec != "aac" || audioStream.SampleRate != 44100 || audioStream.Channels != 1 {
+		t.Fatalf("unexpected audio stream info: %#v", audioStream)
+	}
 	for _, video := range warmScan.Videos {
 		if video.IndexStatus != "unchanged" {
 			t.Fatalf("warm scan video was not marked unchanged: %#v", video)

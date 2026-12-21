@@ -1647,9 +1647,12 @@ function previewDialog(video) {
           <div><p class="eyebrow">Library preview</p><h2 id="preview-title">${escapeHTML(video.name)}</h2></div>
           <button class="modal-close" data-action="close-compare" aria-label="Close">×</button>
         </header>
-        <div class="preview-player">
-          <video controls autoplay preload="metadata" data-playback-video src="${mediaURL(video.inputPath)}"></video>
-          <small>${escapeHTML(video.inputPath)}</small>
+        <div class="preview-body">
+          <div class="preview-player">
+            <video controls autoplay preload="metadata" data-playback-video src="${mediaURL(video.inputPath)}"></video>
+            <small>${escapeHTML(video.inputPath)}</small>
+          </div>
+          <aside class="media-info" data-media-info aria-live="polite"><p class="media-info-note">Reading file details…</p></aside>
         </div>
         <footer class="preview-controls">
           <div class="speed-controls" aria-label="Playback speed">
@@ -1661,6 +1664,69 @@ function previewDialog(video) {
         </footer>
       </section>
     </div>
+  `;
+}
+
+async function loadMediaInfo(path) {
+  let html;
+  try {
+    html = mediaInfoHTML(await api(`/api/media-info?path=${encodeURIComponent(path)}`));
+  } catch (error) {
+    html = `<p class="media-info-note">${escapeHTML(error.message)}</p>`;
+  }
+  if (state.compare?.id !== "preview" || state.compare.inputPath !== path) return;
+  const panel = document.querySelector("[data-media-info]");
+  if (panel) panel.innerHTML = html;
+}
+
+function formatBitrate(bitsPerSecond) {
+  if (!bitsPerSecond) return "";
+  return bitsPerSecond >= 10_000_000
+    ? `${(bitsPerSecond / 1_000_000).toFixed(1)} Mb/s`
+    : `${Math.round(bitsPerSecond / 1000).toLocaleString()} kb/s`;
+}
+
+function mediaInfoHTML(info) {
+  const rows = (pairs) => pairs
+    .filter(([, value]) => value)
+    .map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHTML(value)}</dd></div>`)
+    .join("");
+  const streamTitle = { video: "Video", audio: "Audio", subtitle: "Subtitles" };
+  const streams = info.streams.map((stream) => {
+    const codec = [stream.codecLong || stream.codec, stream.tag && `(${stream.tag})`].filter(Boolean).join(" ");
+    const color = [stream.colorSpace, stream.colorTransfer, stream.colorPrimaries]
+      .filter((value) => value && value !== "unknown");
+    const pairs = [
+      ["Codec", codec],
+      ["Profile", stream.profile],
+      ["Resolution", stream.width && stream.height ? `${stream.width}×${stream.height}` : ""],
+      ["Frame rate", stream.fps ? `${stream.fps} fps` : ""],
+      ["Pixel format", [stream.pixelFormat, stream.bitDepth && `${stream.bitDepth}-bit`].filter(Boolean).join(" · ")],
+      ["Color", [...new Set(color)].join(" / ")],
+      ["Channels", [stream.channels, stream.channelLayout && `(${stream.channelLayout})`].filter(Boolean).join(" ")],
+      ["Sample rate", stream.sampleRate ? `${(stream.sampleRate / 1000).toLocaleString()} kHz` : ""],
+      ["Bitrate", formatBitrate(stream.bitrate)],
+      ["Language", stream.language === "und" ? "" : stream.language],
+      ["Title", stream.title],
+    ];
+    return `
+      <section>
+        <h3>${streamTitle[stream.type] || stream.type || "Stream"} <small>stream ${stream.index}</small></h3>
+        <dl>${rows(pairs)}</dl>
+      </section>
+    `;
+  }).join("");
+  return `
+    <section>
+      <h3>File</h3>
+      <dl>${rows([
+        ["Container", info.format],
+        ["Duration", formatDuration(info.duration)],
+        ["Size", info.size ? formatBytes(info.size) : ""],
+        ["Overall bitrate", formatBitrate(info.bitrate)],
+      ])}</dl>
+    </section>
+    ${streams}
   `;
 }
 
@@ -2330,6 +2396,7 @@ app.addEventListener("click", async (event) => {
       savedPercent: 0,
       originalDeleted: true,
     });
+    loadMediaInfo(video.path);
   }
   if (action === "start-job") await startJob();
   if (action === "pause-job") await controlJob(actionButton.dataset.job, "pause");

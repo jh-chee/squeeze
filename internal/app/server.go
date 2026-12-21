@@ -142,6 +142,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/estimates", s.handleEstimate)
 	mux.HandleFunc("GET /api/thumbnail", s.handleThumbnail)
 	mux.HandleFunc("GET /api/media", s.handleMedia)
+	mux.HandleFunc("GET /api/media-info", s.handleMediaInfo)
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
 	mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
 	mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)
@@ -420,6 +421,27 @@ func renderThumbnail(ctx context.Context, source, target string) error {
 		lastOutput = "FFmpeg produced no frame"
 	}
 	return fmt.Errorf("generate thumbnail: %s", lastOutput)
+}
+
+func (s *Server) handleMediaInfo(w http.ResponseWriter, r *http.Request) {
+	fs, _ := s.current()
+	if fs == nil {
+		writeAPIError(w, http.StatusPreconditionRequired, errors.New("choose a media folder first"))
+		return
+	}
+	abs, _, err := fs.isRegular(r.URL.Query().Get("path"))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	info, err := probeMediaInfo(ctx, abs)
+	if err != nil {
+		writeAPIError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
