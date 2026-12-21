@@ -288,6 +288,47 @@ Before removing either version:
   to permanent deletion.
 - Review history records what moved, when, and whether restoration is possible.
 
+## R6 — Windows download with FFmpeg included
+
+**Status:** Planned, not started. Explored 2026-12-21.
+
+### Goal
+
+Let Windows users download one zip, unzip it, and run Squeeze without
+installing FFmpeg first. Today a missing FFmpeg stops Squeeze with an install
+hint (`winget install Gyan.FFmpeg`).
+
+### Plan
+
+- Look up `ffmpeg` and `ffprobe` in the folder of the Squeeze executable first,
+  then on PATH. Today only PATH is searched.
+- In the Release workflow, download a pinned Gyan FFmpeg essentials build (for
+  example the `9.1` tag of `GyanD/codexffmpeg`), verify its SHA-256, and pack
+  `squeeze.exe`, `ffmpeg.exe`, `ffprobe.exe`, the GPLv3 text and a link to the
+  matching FFmpeg source into `squeeze-windows-amd64-with-ffmpeg.zip`.
+- Keep the plain `squeeze-windows-amd64.exe` for users who already have FFmpeg.
+
+### Findings
+
+- A GPL build is needed for `libx264` and `libx265`. Shipping FFmpeg as a
+  separate program next to Squeeze is aggregation under the GPL, so Squeeze
+  itself does not become GPL (usual reading of the GPL FAQ, not legal advice).
+- Size of `ffmpeg.exe` plus `ffprobe.exe` (and DLLs), FFmpeg 9.1: Gyan
+  essentials static 77 MB zipped; Gyan full shared 93 MB; BtbN gpl shared
+  74 MB. DLL (shared) builds barely help, because `avcodec` alone is about
+  100 MB.
+- A custom build with all decoders but only the H.264/HEVC encoders Squeeze
+  uses (x264, x265, NVENC, QSV, AMF) would likely be much smaller, at the cost
+  of building FFmpeg in CI. Only worth it if the zip size becomes a problem.
+
+### Rejected
+
+- Download FFmpeg on first run: needs a setup screen, download, checksum check
+  and progress; reconsider only if the zip size matters.
+- Embed FFmpeg inside `squeeze.exe`: about 200 MB, slow first start, and
+  antivirus tools often flag programs that write and run other programs.
+- macOS and Linux bundles: users there install FFmpeg with `brew` or `apt`.
+
 ## Delivery order
 
 1. R1 database, migrations, folder registry, and indexed scans
