@@ -310,6 +310,11 @@ function libraryRoots() {
   return state.health?.roots || [];
 }
 
+function trashPath(root) {
+  const separator = /^[A-Za-z]:\\|^\\\\/.test(root) ? "\\" : "/";
+  return [root, ".squeeze-trash", "files"].join(separator);
+}
+
 function rootChangeLocked() {
   return state.jobs.some((job) => ["queued", "running", "paused"].includes(job.status));
 }
@@ -1810,7 +1815,7 @@ function cleanupSettingsPanel(pending, history) {
     <section class="panel recovery">
       <div>
         <strong>Recovery folder · ${recoverable.length} file${recoverable.length === 1 ? "" : "s"} · ${formatBytes(recoverableBytes)}</strong>
-        <small class="faint">${libraryRoots().length > 1 ? ".squeeze-trash/files inside each media folder" : `${escapeHTML(state.health?.root || "Media root")}/.squeeze-trash/files`}</small>
+        <small class="faint">${libraryRoots().length > 1 ? ".squeeze-trash/files inside each media folder" : escapeHTML(trashPath(state.health?.root || "Media root"))}</small>
       </div>
       <button class="btn danger" data-action="empty-recovery" ${canEmpty && !state.emptyingRecovery ? "" : "disabled"} title="${pending.length ? "Review every finished output first" : recoverable.length ? "Permanently delete all recoverable files" : "Recovery folder is empty"}">
         ${state.emptyingRecovery ? `<span class="spinner"></span> Cleaning…` : "Empty recovery folder"}
