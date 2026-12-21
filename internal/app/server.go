@@ -751,14 +751,16 @@ func (s *Server) healthPayload() map[string]any {
 		"rootSelected": s.fs != nil,
 		"rootName":     "",
 		"root":         "",
+		"roots":        []LibraryRoot{},
 		"ffmpeg":       true,
 		"encoders":     s.encoders,
 		"scanPath":     ".",
 		"recursive":    true,
 	}
 	if s.fs != nil {
-		payload["rootName"] = filepath.Base(s.fs.root)
+		payload["rootName"] = s.fs.name()
 		payload["root"] = s.fs.root
+		payload["roots"] = s.fs.roots()
 		payload["scanPath"] = s.activeFolder.ScanPath
 		payload["recursive"] = s.activeFolder.Recursive
 	}

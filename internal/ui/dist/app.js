@@ -306,6 +306,10 @@ function activeJobs() {
   return state.jobs.filter((job) => job.status === "queued" || job.status === "running");
 }
 
+function libraryRoots() {
+  return state.health?.roots || [];
+}
+
 function rootChangeLocked() {
   return state.jobs.some((job) => ["queued", "running", "paused"].includes(job.status));
 }
@@ -573,8 +577,12 @@ function rootFoot() {
   const locked = rootChangeLocked();
   return `
     <div class="root-foot">
-      <span title="${escapeHTML(state.health.root)}"><bdi>${escapeHTML(state.health.root)}</bdi></span>
-      <button class="link" data-action="open-root-dialog" ${locked ? "disabled" : ""} title="${locked ? "Restart Squeeze to choose a different media root after creating jobs" : "Change the media folder"}">Change</button>
+      ${
+        libraryRoots().length > 1
+          ? `<span class="ltr" title="${escapeHTML(libraryRoots().map((root) => root.path).join("\n"))}">${libraryRoots().length} folders</span>`
+          : `<span title="${escapeHTML(state.health.root)}"><bdi>${escapeHTML(state.health.root)}</bdi></span>`
+      }
+      <button class="link" data-action="open-root-dialog" title="Add, remove or switch media folders">Folders</button>
     </div>
   `;
 }
@@ -1174,12 +1182,12 @@ function recentFolderPicker() {
   if (!state.recentFolders.length) return "";
   return `
     <label class="field">
-      <span>Recent folder</span>
+      <span>Switch to a recent library</span>
       <select id="recentFolder" ${rootChangeLocked() ? "disabled" : ""}>
         ${state.recentFolders
           .map(
             (folder) => `
-              <option value="${escapeHTML(folder.path)}" ${folder.active ? "selected" : ""} ${folder.status === "missing" ? "disabled" : ""}>
+              <option value="${folder.id}" ${folder.active ? "selected" : ""} ${folder.status === "missing" ? "disabled" : ""}>
                 ${escapeHTML(folder.name)} · ${folder.videoCount.toLocaleString()} videos · ${formatBytes(folder.totalBytes)}${folder.status === "missing" ? " · missing" : ""}
               </option>`,
           )
@@ -1204,14 +1212,14 @@ function rootChooser() {
   `;
 }
 
-function rootPathEntry(id) {
+function rootPathEntry(id, add = false) {
   return `
     <div class="path-entry">
-      <label class="field" for="${id}"><span>Media folder path</span></label>
+      <label class="field" for="${id}"><span>${add ? "Add a folder by path" : "Media folder path"}</span></label>
       <div>
-        <input id="${id}" data-root-input value="${escapeHTML(state.rootInput)}" placeholder="/mnt/c/Users/you/Videos" autocomplete="off" spellcheck="false" />
-        <button class="btn primary" data-action="set-root" ${state.settingRoot ? "disabled" : ""}>
-          ${state.settingRoot ? `<span class="spinner"></span> Checking…` : "Open folder"}
+        <input id="${id}" data-root-input value="${escapeHTML(state.rootInput)}" placeholder="/mnt/c/Users/you/Videos" autocomplete="off" spellcheck="false" ${add && rootChangeLocked() ? "disabled" : ""} />
+        <button class="btn primary" data-action="set-root" ${state.settingRoot || (add && rootChangeLocked()) ? "disabled" : ""}>
+          ${state.settingRoot ? `<span class="spinner"></span> Checking…` : add ? "Add folder" : "Open folder"}
         </button>
       </div>
       <small class="faint">Examples: <code>/home/you/Videos</code>, <code>/mnt/d/Media</code>, or <code>D:\\Media</code></small>
@@ -1228,7 +1236,7 @@ function folderDialog() {
           <h2 id="folder-title">Scan a folder</h2>
           <button class="icon-btn" data-action="close-folder" aria-label="Close">×</button>
         </header>
-        <p class="muted">Squeeze can only see folders beneath <b>${escapeHTML(state.health?.root || "the configured root")}</b>.</p>
+        <p class="muted">Squeeze can only see folders beneath <b>${escapeHTML(libraryRoots().length > 1 ? state.health.rootName : state.health?.root || "the configured root")}</b>.</p>
         <div class="breadcrumbs">
           <button data-folder=".">${escapeHTML(state.health?.rootName || "Root")}</button>
           ${parts
@@ -1267,18 +1275,32 @@ function folderDialog() {
 }
 
 function rootPathDialog() {
+  const roots = libraryRoots();
+  const locked = rootChangeLocked();
   return `
     <div class="modal-backdrop" data-action="close-root-dialog">
       <section class="modal root-modal" role="dialog" aria-modal="true" aria-labelledby="root-title">
         <header>
-          <h2 id="root-title">Media folder</h2>
+          <h2 id="root-title">Media folders</h2>
           <button class="icon-btn" data-action="close-root-dialog" aria-label="Close">×</button>
         </header>
-        <p class="muted">Squeeze only exposes this folder and the folders inside it to the web page.</p>
+        <p class="muted">Squeeze only exposes these folders and the folders inside them to the web page.</p>
+        ${locked ? `<p class="note">Folders can't change while a job is queued, running or paused.</p>` : ""}
+        <div class="root-list">
+          ${roots
+            .map(
+              (root) => `
+              <div class="root-row">
+                ${icons.folder}
+                <span><strong>${escapeHTML(root.name)}</strong><small class="faint">${escapeHTML(root.path)}</small></span>
+                ${roots.length > 1 ? `<button class="btn ghost" data-action="remove-root" data-path="${escapeHTML(root.path)}" ${locked || state.settingRoot ? "disabled" : ""}>Remove</button>` : ""}
+              </div>`,
+            )
+            .join("")}
+        </div>
+        ${rootPathEntry("root-path-dialog", true)}
+        <button class="btn wide" data-action="pick-root" data-add="1" ${locked || state.picking ? "disabled" : ""}>${icons.folder} ${state.picking ? "Folder browser is open…" : "Add with the system folder browser"}</button>
         ${recentFolderPicker()}
-        ${rootPathEntry("root-path-dialog")}
-        <div class="divider"><span>or</span></div>
-        <button class="btn wide" data-action="pick-root">${icons.folder} Use the system folder browser</button>
       </section>
     </div>
   `;
@@ -1788,7 +1810,7 @@ function cleanupSettingsPanel(pending, history) {
     <section class="panel recovery">
       <div>
         <strong>Recovery folder · ${recoverable.length} file${recoverable.length === 1 ? "" : "s"} · ${formatBytes(recoverableBytes)}</strong>
-        <small class="faint">${escapeHTML(state.health?.root || "Media root")}/.squeeze-trash/files</small>
+        <small class="faint">${libraryRoots().length > 1 ? ".squeeze-trash/files inside each media folder" : `${escapeHTML(state.health?.root || "Media root")}/.squeeze-trash/files`}</small>
       </div>
       <button class="btn danger" data-action="empty-recovery" ${canEmpty && !state.emptyingRecovery ? "" : "disabled"} title="${pending.length ? "Review every finished output first" : recoverable.length ? "Permanently delete all recoverable files" : "Recovery folder is empty"}">
         ${state.emptyingRecovery ? `<span class="spinner"></span> Cleaning…` : "Empty recovery folder"}
@@ -2180,27 +2202,17 @@ async function deleteSavedFilter() {
   }
 }
 
-async function pickRoot() {
+async function pickRoot(add = false) {
   if (state.picking) return;
   state.picking = true;
   render();
   try {
-    const result = await api("/api/folders/pick", {
+    const result = await api(`/api/folders/pick${add ? "?add=1" : ""}`, {
       method: "POST",
       body: JSON.stringify({}),
     });
     if (result.cancelled) return;
-    state.health = result;
-    state.rootInput = result.root;
-    state.rootDialog = false;
-    state.chosenFolder = ".";
-    state.videos = [];
-    state.selected.clear();
-    state.folder = await api("/api/folders?path=.");
-    toast(`Media folder selected: ${result.rootName}`);
-    await scan();
-    await loadJobs(false);
-    await loadCleanupSettings();
+    await libraryChanged(result, null, add ? "Folder added" : "Media folder selected");
   } catch (error) {
     toast(error.message, "bad");
   } finally {
@@ -2209,40 +2221,55 @@ async function pickRoot() {
   }
 }
 
-async function setRootFromInput(pathOverride = "", recentFolder = null) {
-  if (state.settingRoot) return;
+async function setRootFromInput() {
   const input = document.querySelector("[data-root-input]");
-  state.rootInput = pathOverride || input?.value.trim() || state.rootInput.trim();
+  state.rootInput = input?.value.trim() || state.rootInput.trim();
   if (!state.rootInput) {
     toast("Enter a folder path", "bad");
     input?.focus();
     return;
   }
+  // In the folders dialog the path joins the library; on first run it starts one.
+  const adding = state.rootDialog && state.health?.rootSelected;
+  const paths = adding ? [...libraryRoots().map((root) => root.path), state.rootInput] : [state.rootInput];
+  await applyLibrary(paths, null, adding ? "Folder added" : "Media folder selected");
+}
+
+async function applyLibrary(paths, recentFolder, message) {
+  if (state.settingRoot) return;
   state.settingRoot = true;
   render();
   try {
     const result = await api("/api/root", {
       method: "POST",
-      body: JSON.stringify({ path: state.rootInput }),
+      body: JSON.stringify({ paths }),
     });
-    state.health = result;
-    state.rootInput = result.root;
-    state.rootDialog = false;
-    state.chosenFolder = recentFolder?.scanPath || ".";
-    state.recursive = recentFolder?.recursive ?? true;
-    state.videos = [];
-    state.selected.clear();
-    state.folder = await api(`/api/folders?path=${encodeURIComponent(state.chosenFolder)}`);
-    toast(`Media folder selected: ${result.rootName}`);
-    await scan();
-    await loadJobs(false);
-    await loadCleanupSettings();
+    await libraryChanged(result, recentFolder, message || "Media folder selected");
   } catch (error) {
     toast(error.message, "bad");
   } finally {
     state.settingRoot = false;
     render();
   }
+}
+
+async function libraryChanged(health, recentFolder, message) {
+  const keepDialog = state.rootDialog && message !== "Media folder selected";
+  state.health = health;
+  state.rootInput = "";
+  state.rootDialog = keepDialog;
+  state.chosenFolder = recentFolder?.scanPath || ".";
+  state.recursive = recentFolder?.recursive ?? true;
+  state.folderPrefix = "";
+  state.focusPath = "";
+  state.videos = [];
+  state.selected.clear();
+  state.folder = await api(`/api/folders?path=${encodeURIComponent(state.chosenFolder)}`);
+  toast(`${message}: ${health.rootName}`);
+  await scan();
+  await loadJobs(false);
+  await loadCleanupSettings();
+  await loadRecentFolders();
 }
 
 async function scan() {
@@ -2638,7 +2665,7 @@ app.addEventListener("click", async (event) => {
   if (!actionButton) return;
   const action = actionButton.dataset.action;
   if (action === "open-root-dialog") {
-    state.rootInput = state.health?.root || state.rootInput;
+    state.rootInput = "";
     state.rootDialog = true;
     render();
     setTimeout(() => document.querySelector("[data-root-input]")?.focus(), 0);
@@ -2648,7 +2675,13 @@ app.addEventListener("click", async (event) => {
     render();
   }
   if (action === "set-root") await setRootFromInput();
-  if (action === "pick-root") await pickRoot();
+  if (action === "remove-root") {
+    const roots = libraryRoots();
+    const removed = roots.find((root) => root.path === actionButton.dataset.path);
+    const paths = roots.map((root) => root.path).filter((path) => path !== actionButton.dataset.path);
+    await applyLibrary(paths, null, `Removed ${removed?.name || "folder"} · Library`);
+  }
+  if (action === "pick-root") await pickRoot(actionButton.dataset.add === "1");
   if (action === "open-folder") await openFolderDialog();
   if (action === "close-folder" && event.target === actionButton) {
     state.folderDialog = false;
@@ -2969,8 +3002,8 @@ app.addEventListener("change", async (event) => {
     scan();
   }
   if (event.target.id === "recentFolder") {
-    const recent = state.recentFolders.find((folder) => folder.path === event.target.value);
-    if (recent) await setRootFromInput(recent.path, recent);
+    const recent = state.recentFolders.find((folder) => String(folder.id) === event.target.value);
+    if (recent) await applyLibrary(recent.paths || [recent.path], recent);
   }
   if (event.target.id === "sort") {
     state.sort = event.target.value;

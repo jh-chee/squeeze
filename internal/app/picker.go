@@ -19,7 +19,9 @@ import (
 var errPickerCancelled = errors.New("folder selection cancelled")
 var errRootLocked = errors.New("the media root cannot be changed after jobs have been created; restart Squeeze to choose another root")
 
-func (s *Server) handlePickFolder(w http.ResponseWriter, _ *http.Request) {
+// handlePickFolder opens the system folder picker. With ?add=1 the picked
+// folder joins the current library instead of replacing it.
+func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 	selected, err := pickFolder()
 	if errors.Is(err, errPickerCancelled) {
 		writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
@@ -28,6 +30,9 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, _ *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if fs, _ := s.current(); fs != nil && r.URL.Query().Get("add") == "1" {
+		selected = fs.root + libraryKeySeparator + selected
 	}
 	if err := s.configureRoot(selected); errors.Is(err, errRootLocked) {
 		writeAPIError(w, http.StatusConflict, err)
@@ -43,17 +48,26 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSetRoot(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Path string `json:"path"`
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
 	}
 	if err := decodeJSON(w, r, &request); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err)
 		return
 	}
-	selected, err := normalizeEnteredRoot(request.Path)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, err)
-		return
+	paths := request.Paths
+	if len(paths) == 0 {
+		paths = []string{request.Path}
 	}
+	for index, path := range paths {
+		normalized, err := normalizeEnteredRoot(path)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err)
+			return
+		}
+		paths[index] = normalized
+	}
+	selected := strings.Join(paths, libraryKeySeparator)
 	if err := s.configureRoot(selected); errors.Is(err, errRootLocked) {
 		writeAPIError(w, http.StatusConflict, err)
 		return
@@ -90,7 +104,11 @@ func (s *Server) configureRoot(selected string) error {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	recent, err := s.store.touchFolder(ctx, fs.root, selected)
+	displayPath := selected
+	if fs.multiFolder() {
+		displayPath = fs.root
+	}
+	recent, err := s.store.touchFolder(ctx, fs.root, displayPath, fs.name())
 	cancel()
 	if err != nil {
 		return err

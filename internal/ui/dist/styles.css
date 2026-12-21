@@ -236,6 +236,13 @@ input[type="range"] { accent-color: var(--accent); }
 .path-entry { display: flex; flex-direction: column; gap: 6px; }
 .path-entry > div { display: flex; gap: 8px; }
 .path-entry input { flex: 1; }
+.root-list { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; }
+.root-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; }
+.root-row + .root-row { border-top: 1px solid var(--line); }
+.root-row > svg { flex: none; color: var(--faint); }
+.root-row span { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.root-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.root-foot span.ltr { direction: ltr; }
 .divider { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 

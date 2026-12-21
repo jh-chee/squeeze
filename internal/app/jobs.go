@@ -244,18 +244,31 @@ func (m *jobManager) create(_ context.Context, request JobRequest) (Job, error) 
 	if len(job.Tasks) == 0 {
 		return Job{}, errors.New("the selection contained no unique videos")
 	}
-	available, err := availableDiskBytes(m.fs.root)
-	if err != nil {
-		return Job{}, fmt.Errorf("check available disk space: %w", err)
+	// Outputs land next to their inputs, so each media folder needs room for
+	// its own share of the batch.
+	inputBytesByFolder := make(map[string]int64)
+	for _, task := range job.Tasks {
+		folder, _, err := m.fs.split(task.InputPath)
+		if err != nil {
+			return Job{}, err
+		}
+		inputBytesByFolder[folder.root] += task.InputBytes
 	}
 	const freeSpaceHeadroom = uint64(1 << 30)
-	required := uint64(job.TotalInputBytes) + freeSpaceHeadroom
-	if available < required {
-		return Job{}, fmt.Errorf(
-			"not enough free space: %s available, %s required including 1 GB headroom",
-			formatByteCount(available),
-			formatByteCount(required),
-		)
+	for folderRoot, inputBytes := range inputBytesByFolder {
+		available, err := availableDiskBytes(folderRoot)
+		if err != nil {
+			return Job{}, fmt.Errorf("check available disk space: %w", err)
+		}
+		required := uint64(inputBytes) + freeSpaceHeadroom
+		if available < required {
+			return Job{}, fmt.Errorf(
+				"not enough free space in %s: %s available, %s required including 1 GB headroom",
+				folderRoot,
+				formatByteCount(available),
+				formatByteCount(required),
+			)
+		}
 	}
 
 	m.mu.Lock()

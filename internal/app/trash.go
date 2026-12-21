@@ -71,12 +71,11 @@ func (m *jobManager) emptyRecoveryFolder() (RecoveryCleanupResult, error) {
 			if !task.UndoAvailable || task.TrashRecordID == 0 {
 				continue
 			}
-			cleanPath := filepath.ToSlash(filepath.Clean(filepath.FromSlash(task.RecycledPath)))
-			expectedPrefix := squeezeTrashDirectory + "/files/"
-			if !strings.HasPrefix(cleanPath, expectedPrefix) {
+			_, inside, splitErr := m.fs.split(task.RecycledPath)
+			if splitErr != nil || !strings.HasPrefix(filepath.ToSlash(inside), squeezeTrashDirectory+"/files/") {
 				return result, errors.New("refusing to remove a file outside the Squeeze recovery folder")
 			}
-			absolute, _, err := m.fs.resolve(cleanPath)
+			absolute, _, err := m.fs.resolve(task.RecycledPath)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return result, fmt.Errorf("locate recovery item: %w", err)
 			}
@@ -114,9 +113,10 @@ func (m *jobManager) emptyRecoveryFolder() (RecoveryCleanupResult, error) {
 		}
 	}
 	if result.Removed > 0 {
-		filesDirectory := filepath.Join(m.fs.root, squeezeTrashDirectory, "files")
-		_ = os.Remove(filesDirectory)
-		_ = os.Remove(filepath.Join(m.fs.root, squeezeTrashDirectory))
+		for _, folder := range m.fs.folders {
+			_ = os.Remove(filepath.Join(folder.root, squeezeTrashDirectory, "files"))
+			_ = os.Remove(filepath.Join(folder.root, squeezeTrashDirectory))
+		}
 	}
 	return result, nil
 }
@@ -131,22 +131,26 @@ func (m *jobManager) moveToTrash(
 	if err != nil {
 		return TrashRecord{}, err
 	}
+	folder, _, err := m.fs.split(relativePath)
+	if err != nil {
+		return TrashRecord{}, err
+	}
 	if info.Size() == 0 {
 		return TrashRecord{}, errors.New("refusing to move an empty file to the recovery folder")
 	}
-	filesDirectory, err := m.secureTrashFilesDirectory()
+	filesDirectory, err := secureTrashFilesDirectory(folder)
 	if err != nil {
 		return TrashRecord{}, err
 	}
 	filename := randomID() + "-" + filepath.Base(source)
 	target := filepath.Join(filesDirectory, filename)
-	if !pathWithin(m.fs.root, target) {
+	if !pathWithin(folder.root, target) {
 		return TrashRecord{}, errUnsafePath
 	}
 	if err := os.Rename(source, target); err != nil {
 		return TrashRecord{}, fmt.Errorf("move file into the Squeeze recovery folder: %w", err)
 	}
-	trashedRelative, err := filepath.Rel(m.fs.root, target)
+	trashedRelative, err := filepath.Rel(folder.root, target)
 	if err != nil {
 		_ = os.Rename(target, source)
 		return TrashRecord{}, fmt.Errorf("resolve recovery-folder path: %w", err)
@@ -160,7 +164,7 @@ func (m *jobManager) moveToTrash(
 		taskID,
 		decision,
 		filepath.ToSlash(relativePath),
-		filepath.ToSlash(trashedRelative),
+		folder.relative(filepath.ToSlash(trashedRelative)),
 	)
 	if err != nil {
 		if rollbackErr := os.Rename(target, source); rollbackErr != nil {
@@ -209,8 +213,10 @@ func (m *jobManager) restoreFromTrash(recordID int64) (TrashRecord, error) {
 	return record, nil
 }
 
-func (m *jobManager) secureTrashFilesDirectory() (string, error) {
-	trashRoot := filepath.Join(m.fs.root, squeezeTrashDirectory)
+// secureTrashFilesDirectory returns the recovery folder inside the media
+// folder that holds the file, so moving a file there never crosses drives.
+func secureTrashFilesDirectory(folder *sandboxFolder) (string, error) {
+	trashRoot := filepath.Join(folder.root, squeezeTrashDirectory)
 	filesDirectory := filepath.Join(trashRoot, "files")
 	for _, directory := range []string{trashRoot, filesDirectory} {
 		info, err := os.Lstat(directory)
@@ -225,7 +231,7 @@ func (m *jobManager) secureTrashFilesDirectory() (string, error) {
 			return "", errors.New("the Squeeze recovery path is not a safe directory")
 		}
 		real, err := filepath.EvalSymlinks(directory)
-		if err != nil || !pathWithin(m.fs.realRoot, real) {
+		if err != nil || !pathWithin(folder.realRoot, real) {
 			return "", errors.New("the Squeeze recovery folder escapes the configured media root")
 		}
 	}

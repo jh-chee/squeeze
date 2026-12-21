@@ -29,6 +29,7 @@ type CleanupSettings struct {
 type RecentFolder struct {
 	ID            int64      `json:"id"`
 	Path          string     `json:"path"`
+	Paths         []string   `json:"paths"`
 	Name          string     `json:"name"`
 	Pinned        bool       `json:"pinned"`
 	LastOpenedAt  time.Time  `json:"lastOpenedAt"`
@@ -438,7 +439,7 @@ func (s *libraryStore) applyMigrationOne(ctx context.Context) error {
 	return nil
 }
 
-func (s *libraryStore) touchFolder(ctx context.Context, path, displayPath string) (RecentFolder, error) {
+func (s *libraryStore) touchFolder(ctx context.Context, path, displayPath, name string) (RecentFolder, error) {
 	now := time.Now()
 	if displayPath == "" {
 		displayPath = path
@@ -453,7 +454,7 @@ func (s *libraryStore) touchFolder(ctx context.Context, path, displayPath string
 			last_opened_at = excluded.last_opened_at,
 			status = 'ready',
 			updated_at = excluded.updated_at
-	`, path, displayPath, filepath.Base(path), now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	`, path, displayPath, name, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return RecentFolder{}, fmt.Errorf("remember media folder: %w", err)
 	}
@@ -486,8 +487,10 @@ func (s *libraryStore) recentFolders(ctx context.Context) ([]RecentFolder, error
 		if err != nil {
 			return nil, err
 		}
-		if info, statErr := os.Stat(folder.Path); statErr != nil || !info.IsDir() {
-			folder.Status = "missing"
+		for _, path := range folder.Paths {
+			if info, statErr := os.Stat(path); statErr != nil || !info.IsDir() {
+				folder.Status = "missing"
+			}
 		}
 		folders = append(folders, folder)
 	}
@@ -524,6 +527,7 @@ func scanRecentFolder(row rowScanner) (RecentFolder, error) {
 	); err != nil {
 		return RecentFolder{}, fmt.Errorf("read recent folder: %w", err)
 	}
+	folder.Paths = libraryRoots(folder.Path)
 	folder.Pinned = pinned != 0
 	folder.Recursive = recursive != 0
 	folder.LastOpenedAt = time.UnixMilli(openedMillis)

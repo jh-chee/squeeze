@@ -68,7 +68,7 @@ func TestClearIsRefusedWhileAnEncodeIsStopping(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if _, err := store.touchFolder(t.Context(), root, root); err != nil {
+	if _, err := store.touchFolder(t.Context(), root, root, filepath.Base(root)); err != nil {
 		t.Fatal(err)
 	}
 	fs, err := newSandbox(root)
@@ -224,7 +224,7 @@ func TestJobsRunInQueueOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if _, err := store.touchFolder(t.Context(), root, root); err != nil {
+	if _, err := store.touchFolder(t.Context(), root, root, filepath.Base(root)); err != nil {
 		t.Fatal(err)
 	}
 	fs, err := newSandbox(root)

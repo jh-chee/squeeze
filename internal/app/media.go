@@ -259,6 +259,13 @@ func parseRatio(raw string) float64 {
 }
 
 func listFolders(box *sandbox, relative string) ([]Folder, string, error) {
+	if box.isLibraryRoot(relative) {
+		folders := make([]Folder, len(box.folders))
+		for index, folder := range box.folders {
+			folders[index] = Folder{Name: folder.name, Path: folder.name}
+		}
+		return folders, ".", nil
+	}
 	abs, clean, err := box.resolve(relative)
 	if err != nil {
 		return nil, "", err
@@ -270,8 +277,8 @@ func listFolders(box *sandbox, relative string) ([]Folder, string, error) {
 	folders := make([]Folder, 0)
 	for _, entry := range entries {
 		if entry.Name() != squeezeTrashDirectory && entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
-			path := filepath.Join(clean, entry.Name())
-			folders = append(folders, Folder{Name: entry.Name(), Path: filepath.ToSlash(path)})
+			path := filepath.ToSlash(filepath.Join(filepath.FromSlash(clean), entry.Name()))
+			folders = append(folders, Folder{Name: entry.Name(), Path: path})
 		}
 	}
 	sort.Slice(folders, func(i, j int) bool {
@@ -282,16 +289,36 @@ func listFolders(box *sandbox, relative string) ([]Folder, string, error) {
 
 func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recursive bool) (ScanResult, error) {
 	startedAt := time.Now()
-	abs, clean, err := box.resolve(relative)
-	if err != nil {
-		return ScanResult{}, err
+	type walkRoot struct {
+		abs    string
+		folder *sandboxFolder
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return ScanResult{}, err
-	}
-	if !info.IsDir() {
-		return ScanResult{}, errors.New("scan path is not a directory")
+	var (
+		walkRoots []walkRoot
+		clean     = "."
+	)
+	if box.isLibraryRoot(relative) {
+		for index := range box.folders {
+			walkRoots = append(walkRoots, walkRoot{abs: box.folders[index].root, folder: &box.folders[index]})
+		}
+	} else {
+		abs, resolved, err := box.resolve(relative)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		if !info.IsDir() {
+			return ScanResult{}, errors.New("scan path is not a directory")
+		}
+		folder, _, err := box.split(relative)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		walkRoots = append(walkRoots, walkRoot{abs: abs, folder: folder})
+		clean = resolved
 	}
 
 	type candidate struct {
@@ -300,41 +327,44 @@ func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recurs
 		info     os.FileInfo
 	}
 	candidates := make([]candidate, 0)
-	walkErr := filepath.WalkDir(abs, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&fs.ModeSymlink != 0 {
+	for _, walk := range walkRoots {
+		abs, folder := walk.abs, walk.folder
+		walkErr := filepath.WalkDir(abs, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.Type()&fs.ModeSymlink != 0 {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if entry.IsDir() {
-				return filepath.SkipDir
+				if path != abs && entry.Name() == squeezeTrashDirectory {
+					return filepath.SkipDir
+				}
+				if path != abs && !recursive {
+					return filepath.SkipDir
+				}
+				return nil
 			}
-			return nil
-		}
-		if entry.IsDir() {
-			if path != abs && entry.Name() == squeezeTrashDirectory {
-				return filepath.SkipDir
+			if !entry.Type().IsRegular() || !isVideoCandidate(path) {
+				return nil
 			}
-			if path != abs && !recursive {
-				return filepath.SkipDir
+			entryInfo, err := entry.Info()
+			if err != nil {
+				return err
 			}
+			rel, err := filepath.Rel(folder.root, path)
+			if err != nil {
+				return err
+			}
+			candidates = append(candidates, candidate{abs: path, relative: folder.relative(filepath.ToSlash(rel)), info: entryInfo})
 			return nil
+		})
+		if walkErr != nil {
+			return ScanResult{}, walkErr
 		}
-		if !entry.Type().IsRegular() || !isVideoCandidate(path) {
-			return nil
-		}
-		entryInfo, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(box.root, path)
-		if err != nil {
-			return err
-		}
-		candidates = append(candidates, candidate{abs: path, relative: filepath.ToSlash(rel), info: entryInfo})
-		return nil
-	})
-	if walkErr != nil {
-		return ScanResult{}, walkErr
 	}
 
 	index, err := s.store.mediaIndex(ctx, box.root)

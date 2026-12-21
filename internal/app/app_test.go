@@ -679,7 +679,7 @@ func TestRunningJobRecoversAsInterrupted(t *testing.T) {
 	}
 	defer store.Close()
 	ctx := context.Background()
-	if _, err := store.touchFolder(ctx, root, root); err != nil {
+	if _, err := store.touchFolder(ctx, root, root, filepath.Base(root)); err != nil {
 		t.Fatal(err)
 	}
 	started := time.Now().Add(-time.Minute)

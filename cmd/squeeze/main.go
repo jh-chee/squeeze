@@ -66,7 +66,7 @@ func run() error {
 	if activeRoot == "" {
 		fmt.Printf("Squeeze is ready at %s — choose a media folder in the browser.\n", url)
 	} else {
-		fmt.Printf("Squeeze is serving %s at %s\n", activeRoot, url)
+		fmt.Printf("Squeeze is serving %s at %s\n", strings.ReplaceAll(activeRoot, "\n", ", "), url)
 	}
 	if *openBrowser {
 		go func() {
