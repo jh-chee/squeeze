@@ -399,6 +399,7 @@ function render() {
   // Polling re-renders the page; keep the history panel where the user left it.
   const historyScroll = document.querySelector(".history-scroll")?.scrollTop ?? 0;
   app.innerHTML = shell(content);
+  renderedJobsKey = jobsLayoutKey();
   const historyPanel = document.querySelector(".history-scroll");
   if (historyPanel) historyPanel.scrollTop = historyScroll;
   if (state.view === "library") {
@@ -1281,11 +1282,9 @@ function jobCard(job) {
     (task) => task.state === "completed" && !task.reviewDecision,
   );
   const finished = job.tasks.filter((task) => task.state === "completed" || task.state === "failed").length;
-  const progress = job.tasks.length
-    ? (job.tasks.reduce((sum, task) => sum + task.progress, 0) / job.tasks.length) * 100
-    : 0;
+  const progress = jobProgress(job);
   return `
-    <article class="job-card">
+    <article class="job-card" data-job-card="${job.id}">
       <header>
         <div class="job-state ${job.status}"><i></i>${job.status.replaceAll("_", " ")}</div>
         <div><strong>${finished} / ${job.tasks.length}</strong><span> files</span></div>
@@ -1342,7 +1341,7 @@ function taskRow(task, job) {
   const retryable = ["failed", "interrupted", "cancelled"].includes(task.state);
   const cancellable = ["queued", "running", "interrupted"].includes(task.state);
   return `
-    <div class="task-row">
+    <div class="task-row" data-task-row="${task.id}">
       <div class="task-icon ${task.rejected ? "rejected" : task.state}">${task.rejected ? "×" : task.state === "completed" ? icons.check : task.state === "failed" ? "!" : icons.play}</div>
       <div class="task-main">
         <div><strong>${escapeHTML(task.name)}</strong><span>${escapeHTML(displayState)}</span></div>
@@ -2109,6 +2108,37 @@ async function loadJobs(renderAfter = true) {
 }
 
 let pollTimer;
+let renderedJobsKey = "";
+
+// Everything the pages show about jobs except the live progress of running
+// tasks; when only progress moved, polling patches it instead of re-rendering.
+function jobsLayoutKey() {
+  return JSON.stringify(state.jobs, (key, value) =>
+    key === "progress" || key === "speed" ? undefined : value,
+  );
+}
+
+function jobProgress(job) {
+  return job.tasks.length
+    ? (job.tasks.reduce((sum, task) => sum + task.progress, 0) / job.tasks.length) * 100
+    : 0;
+}
+
+function patchJobProgress() {
+  for (const job of activeJobs()) {
+    const card = document.querySelector(`[data-job-card="${job.id}"]`);
+    if (!card) continue;
+    card.querySelector(".overall-progress i").style.width = `${jobProgress(job)}%`;
+    for (const task of job.tasks) {
+      if (task.state !== "running") continue;
+      const row = card.querySelector(`[data-task-row="${task.id}"]`);
+      if (!row) continue;
+      row.querySelector(".task-progress i").style.width = `${task.progress * 100}%`;
+      row.querySelector(".task-main span").textContent = task.speed || task.state;
+      if (!task.outputBytes) row.querySelector(".task-size strong").textContent = `${Math.round(task.progress * 100)}%`;
+    }
+  }
+}
 const ACTIVE_POLL_INTERVAL = 3000;
 // With no active job, keep checking slowly so a job queued from another tab
 // (or before this tab loaded its list) still starts the progress updates.
@@ -2124,7 +2154,10 @@ async function pollJobs() {
       !state.compare &&
       (state.view === "queue" || state.view === "review")
     ) {
-      render();
+      // A full render of a long queue blocks the page for seconds on a busy
+      // machine, so a progress-only change patches the bars in place.
+      if (jobsLayoutKey() !== renderedJobsKey) render();
+      else if (state.view === "queue") patchJobProgress();
     }
   }
   // A call made while this one waited set its own timer; keep a single loop.
