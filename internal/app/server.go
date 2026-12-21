@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,12 +44,22 @@ func New(root string) (*Server, error) {
 	return NewWithOptions(root, Options{})
 }
 
-func NewWithOptions(root string, options Options) (*Server, error) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		return nil, errors.New("ffmpeg was not found in PATH")
+func ffmpegInstallHint(goos string) string {
+	switch goos {
+	case "windows":
+		return "winget install Gyan.FFmpeg"
+	case "darwin":
+		return "brew install ffmpeg"
+	default:
+		return "sudo apt install ffmpeg (or your distribution's ffmpeg package)"
 	}
-	if _, err := exec.LookPath("ffprobe"); err != nil {
-		return nil, errors.New("ffprobe was not found in PATH")
+}
+
+func NewWithOptions(root string, options Options) (*Server, error) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			return nil, fmt.Errorf("%s was not found on PATH. Install FFmpeg (it includes ffprobe), then start Squeeze again:\n  %s", tool, ffmpegInstallHint(runtime.GOOS))
+		}
 	}
 	encoders, encoderByID, err := discoverEncoders()
 	if err != nil {
