@@ -80,6 +80,7 @@ let comparisonSyncCleanup;
 let libraryLoadObserver;
 let selectedPlaybackRate = 1;
 const HARD_SYNC_DRIFT_SECONDS = 0.05;
+const HARD_SYNC_COOLDOWN_MS = 1000;
 const PLAY_SYNC_DRIFT_SECONDS = 0.03;
 
 const icons = {
@@ -2598,21 +2599,27 @@ function setupComparisonSync() {
     });
   }
 
+  const setRate = (video, rate) => {
+    if (video.playbackRate !== rate) video.playbackRate = rate;
+  };
+  const buffered = (video) => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+  let nextHardSeek = 0;
   const maintainSync = () => {
     if (syncEnabled() && !master.paused && !follower.paused) {
       const drift = follower.currentTime - master.currentTime;
-      if (Math.abs(drift) > HARD_SYNC_DRIFT_SECONDS) {
-        if (!internalSeeks.has(follower)) setTime(follower, master.currentTime);
-        follower.playbackRate = selectedPlaybackRate;
+      if (Math.abs(drift) > HARD_SYNC_DRIFT_SECONDS * Math.max(1, selectedPlaybackRate)) {
+        if (buffered(master) && buffered(follower) && performance.now() >= nextHardSeek) {
+          setTime(follower, master.currentTime);
+          nextHardSeek = performance.now() + HARD_SYNC_COOLDOWN_MS;
+        }
+        setRate(follower, selectedPlaybackRate);
       } else {
-        const correction = Math.max(-0.04, Math.min(0.04, drift * 0.2));
-        follower.playbackRate = selectedPlaybackRate * (1 - correction);
-        master.playbackRate = selectedPlaybackRate;
+        const correction = Math.round(Math.max(-0.04, Math.min(0.04, drift * 0.5)) * 100) / 100;
+        setRate(follower, selectedPlaybackRate * (1 - correction));
+        setRate(master, selectedPlaybackRate);
       }
     } else {
-      videos.forEach((video) => {
-        video.playbackRate = selectedPlaybackRate;
-      });
+      videos.forEach((video) => setRate(video, selectedPlaybackRate));
     }
     animationFrame = requestAnimationFrame(maintainSync);
   };
