@@ -2605,10 +2605,13 @@ function setupComparisonSync() {
   const buffered = (video) => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
   let nextHardSeek = 0;
   const maintainSync = () => {
-    if (syncEnabled() && !master.paused && !follower.paused) {
+    if (syncEnabled() && !master.paused && !follower.paused && !(buffered(master) && buffered(follower))) {
+      videos.forEach((video) => setRate(video, 0));
+    } else if (syncEnabled() && !master.paused && !follower.paused) {
       const drift = follower.currentTime - master.currentTime;
       if (Math.abs(drift) > HARD_SYNC_DRIFT_SECONDS * Math.max(1, selectedPlaybackRate)) {
-        if (buffered(master) && buffered(follower) && performance.now() >= nextHardSeek) {
+        if (performance.now() >= nextHardSeek) {
+          videos.forEach((video) => setRate(video, 0));
           setTime(follower, master.currentTime);
           nextHardSeek = performance.now() + HARD_SYNC_COOLDOWN_MS;
         }
