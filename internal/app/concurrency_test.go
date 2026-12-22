@@ -280,3 +280,57 @@ func TestJobsRunInQueueOrder(t *testing.T) {
 	}
 	t.Fatal("jobs did not finish in time")
 }
+
+// Two tasks writing the same output used to run side by side, and the one
+// that lost the race removed the file the other was still encoding.
+func TestCreateRejectsDuplicateOutputs(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	root := t.TempDir()
+	videoFixture(t, filepath.Join(root, "clip.mp4"), "30", "1280x720")
+	videoFixture(t, filepath.Join(root, "clip.mkv"), "1", "320x240")
+
+	store, err := openLibraryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.touchFolder(t.Context(), root, root, filepath.Base(root)); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := newSandbox(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byID, err := discoverEncoders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newJobManager(fs, byID, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.shutdown()
+	request := func(paths ...string) JobRequest {
+		return JobRequest{Paths: paths, Settings: CompressionSettings{
+			CRF: 30, VideoEncoder: "libx264", Preset: "veryslow",
+			Audio: "none", Container: "mp4", Postfix: "_squeezed",
+			Mode: "sequential", Parallelism: 1,
+		}}
+	}
+
+	if _, err := manager.create(t.Context(), request("clip.mp4", "clip.mkv")); err == nil || !strings.Contains(err.Error(), "would both be saved") {
+		t.Fatalf("same output within one request was accepted: %v", err)
+	}
+	first, err := manager.create(t.Context(), request("clip.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.create(t.Context(), request("clip.mkv")); err == nil || !strings.Contains(err.Error(), "already the output") {
+		t.Fatalf("output of a queued job was accepted again: %v", err)
+	}
+	if _, err := manager.cancel(first.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+}

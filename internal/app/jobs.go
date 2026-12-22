@@ -208,6 +208,7 @@ func (m *jobManager) create(_ context.Context, request JobRequest) (Job, error) 
 		Tasks:     make([]Task, 0, len(request.Paths)),
 	}
 	seen := make(map[string]bool)
+	outputs := make(map[string]string)
 	for _, inputPath := range request.Paths {
 		abs, clean, err := m.fs.resolve(inputPath)
 		if err != nil {
@@ -226,6 +227,10 @@ func (m *jobManager) create(_ context.Context, request JobRequest) (Job, error) 
 		if err != nil {
 			return Job{}, fmt.Errorf("output for %s: %w", clean, err)
 		}
+		if other, taken := outputs[strings.ToLower(outputClean)]; taken {
+			return Job{}, fmt.Errorf("%s and %s would both be saved as %s", other, clean, outputClean)
+		}
+		outputs[strings.ToLower(outputClean)] = clean
 		if _, statErr := os.Stat(outputAbs); statErr == nil {
 			return Job{}, fmt.Errorf("output already exists: %s", outputClean)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -272,6 +277,14 @@ func (m *jobManager) create(_ context.Context, request JobRequest) (Job, error) 
 	}
 
 	m.mu.Lock()
+	for _, other := range m.jobs {
+		for _, task := range other.Tasks {
+			if (task.State == "queued" || task.State == "running") && outputs[strings.ToLower(task.OutputPath)] != "" {
+				m.mu.Unlock()
+				return Job{}, fmt.Errorf("%s is already the output of a queued video", task.OutputPath)
+			}
+		}
+	}
 	m.jobs[job.ID] = job
 	snapshot := cloneJob(job)
 	m.mu.Unlock()
@@ -1043,6 +1056,10 @@ func (m *jobManager) retry(jobID, taskID string) (Job, error) {
 
 	m.mu.Lock()
 	job = m.jobs[jobID]
+	if job == nil {
+		m.mu.Unlock()
+		return Job{}, errors.New("job not found")
+	}
 	for _, inspection := range inspections {
 		for index := range job.Tasks {
 			task := &job.Tasks[index]
@@ -1237,6 +1254,9 @@ func (m *jobManager) deleteOriginal(jobID, taskID, expectedCleanupMode string) (
 		outputInfo, err := os.Stat(outputAbs)
 		if err != nil || outputInfo.Size() == 0 {
 			return Task{}, errors.New("compressed output is missing or empty")
+		}
+		if outputInfo.Size() != task.OutputBytes {
+			return Task{}, errors.New("the compressed output changed after it was encoded; keep both or reject it")
 		}
 		inputAbs, _, err := m.fs.resolve(task.InputPath)
 		if err != nil {

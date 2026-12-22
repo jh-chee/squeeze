@@ -444,6 +444,25 @@ func TestCompressionLifecycleAPI(t *testing.T) {
 		t.Fatalf("keeping both removed the compressed output: %v", err)
 	}
 
+	outputAbs := filepath.Join(root, filepath.FromSlash(task.OutputPath))
+	changed, err := os.OpenFile(outputAbs, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := changed.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	changed.Close()
+	postJSON(t, handler, "/api/reviews/delete-original", map[string]any{
+		"jobId": accepted.ID, "taskId": task.ID, "confirm": true,
+	}, http.StatusBadRequest, nil)
+	if _, err := os.Stat(input); err != nil {
+		t.Fatalf("approving a changed output removed the original: %v", err)
+	}
+	if err := os.Truncate(outputAbs, task.OutputBytes); err != nil {
+		t.Fatal(err)
+	}
+
 	var deleted Task
 	postJSON(t, handler, "/api/reviews/delete-original", map[string]any{
 		"jobId": accepted.ID, "taskId": task.ID, "confirm": true,

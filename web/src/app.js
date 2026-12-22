@@ -79,6 +79,7 @@ const state = {
 let comparisonSyncCleanup;
 let libraryLoadObserver;
 let selectedPlaybackRate = 1;
+let startingJob = false;
 const HARD_SYNC_DRIFT_SECONDS = 0.05;
 const HARD_SYNC_COOLDOWN_MS = 1000;
 const PLAY_SYNC_DRIFT_SECONDS = 0.03;
@@ -210,9 +211,10 @@ function formatBytes(bytes) {
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "—";
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const rest = Math.round(seconds % 60);
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = total % 60;
   return hours
     ? `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`
     : `${minutes}:${String(rest).padStart(2, "0")}`;
@@ -2341,6 +2343,8 @@ async function estimateSelectedVideo() {
 }
 
 async function startJob() {
+  if (startingJob) return;
+  startingJob = true;
   readSettings();
   try {
     const job = await api("/api/jobs", {
@@ -2356,6 +2360,8 @@ async function startJob() {
     pollJobs();
   } catch (error) {
     toast(error.message, "bad");
+  } finally {
+    startingJob = false;
   }
 }
 
