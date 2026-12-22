@@ -2559,22 +2559,42 @@ function setupComparisonSync() {
   const playButton = document.querySelector('[data-action="sync-play"]');
   const seek = document.querySelector("#compare-seek");
   const clock = document.querySelector("[data-compare-time]");
+  const lead = () => playableCompareVideo(videos);
   const showTime = () => {
-    if (clock) clock.textContent = `${formatDuration(master.currentTime) === "—" ? "0:00" : formatDuration(master.currentTime)} / ${formatDuration(master.duration)}`;
-    if (seek && Number.isFinite(master.duration) && master.duration > 0 && document.activeElement !== seek) {
-      seek.value = String(Math.round((master.currentTime / master.duration) * 1000));
+    const video = lead();
+    if (clock) clock.textContent = `${formatDuration(video.currentTime) === "—" ? "0:00" : formatDuration(video.currentTime)} / ${formatDuration(video.duration)}`;
+    if (seek && Number.isFinite(video.duration) && video.duration > 0 && document.activeElement !== seek) {
+      seek.value = String(Math.round((video.currentTime / video.duration) * 1000));
     }
   };
   const showPlaying = () => {
-    if (playButton) playButton.innerHTML = master.paused ? icons.play : icons.pause;
+    if (playButton) playButton.innerHTML = lead().paused ? icons.play : icons.pause;
   };
-  listen(master, "timeupdate", showTime);
-  listen(master, "loadedmetadata", showTime);
-  listen(master, "play", showPlaying);
-  listen(master, "pause", showPlaying);
+  const showUnplayable = (video) => {
+    if (!video.error || video.parentElement.querySelector(`[data-unplayable="${videos.indexOf(video)}"]`)) return;
+    if (video === master) follower.muted = false;
+    const note = document.createElement("span");
+    note.className = `video-error ${video === master ? "left" : "right"}`;
+    note.dataset.unplayable = String(videos.indexOf(video));
+    note.textContent = `This browser can't play the ${video === master ? "original" : "compressed"} file. The clock and seek bar follow the other video.`;
+    video.parentElement.append(note);
+  };
+  for (const video of videos) {
+    listen(video, "timeupdate", showTime);
+    listen(video, "loadedmetadata", showTime);
+    listen(video, "play", showPlaying);
+    listen(video, "pause", showPlaying);
+    listen(video, "error", () => {
+      showUnplayable(video);
+      showTime();
+      showPlaying();
+    });
+    showUnplayable(video);
+  }
   if (seek) {
     listen(seek, "input", () => {
-      if (Number.isFinite(master.duration)) master.currentTime = (Number(seek.value) / 1000) * master.duration;
+      const video = lead();
+      if (Number.isFinite(video.duration)) video.currentTime = (Number(seek.value) / 1000) * video.duration;
     });
   }
 
@@ -2602,6 +2622,10 @@ function setupComparisonSync() {
     cancelAnimationFrame(animationFrame);
     listeners.forEach((remove) => remove());
   };
+}
+
+function playableCompareVideo(videos) {
+  return videos.find((video) => !video.error) || videos[0];
 }
 
 function openComparison(task) {
@@ -2867,9 +2891,9 @@ app.addEventListener("click", async (event) => {
   }
   if (action === "sync-play") {
     const videos = [...document.querySelectorAll("[data-compare-video]")];
-    if (videos.some((video) => video.paused)) {
-      const time = videos[0].currentTime;
-      const playback = videos.map((video) => {
+    if (videos.some((video) => video.paused && !video.error)) {
+      const time = playableCompareVideo(videos).currentTime;
+      const playback = videos.filter((video) => !video.error).map((video) => {
         video.currentTime = time;
         return video.play();
       });

@@ -381,7 +381,11 @@ input[type="range"] { accent-color: var(--accent); }
 .wipe-line b { position: absolute; top: 50%; left: 50%; display: grid; place-items: center; width: 30px; height: 30px; margin: -15px; border-radius: 50%; background: #fff; color: #111; font-size: 13px; }
 .wipe-range { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
 .side { display: grid; flex: none; grid-template-columns: 1fr 1fr; gap: 10px; }
-.pane { min-width: 0; }
+.pane { position: relative; min-width: 0; }
+.video-error { position: absolute; bottom: 10px; z-index: 1; max-width: calc(50% - 20px); padding: 6px 9px; border-radius: 5px; background: rgb(0 0 0 / 70%); color: #fff; font-size: 12px; pointer-events: none; }
+.video-error.left { left: 10px; }
+.video-error.right { right: 10px; }
+.pane .video-error { left: 10px; right: 10px; bottom: 50px; max-width: none; }
 .pane-label { display: flex; justify-content: space-between; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
 .pane video { display: block; width: 100%; border-radius: 8px; background: #000; aspect-ratio: 16 / 9; }
 .transport { display: flex; align-items: center; gap: 10px; color: var(--muted); }
