@@ -299,3 +299,17 @@ DNS rebinding.
 6. P2 — CSRF / DNS-rebinding middleware.
 7. P1/P3 — CI additions (ffmpeg, vet, gofmt, race) and test fixes.
 8. P3 — assorted cleanup and build-hygiene.
+
+---
+
+## Addendum 2026-12-22 — open items from a bug hunt
+
+Found by review; the four that could lose data or crash were fixed in `bf87205`. Still open:
+
+1. A database save can fail after a file was already recycled or deleted, so the review is not recorded.
+2. Audio "copy" into MP4 fails for PCM audio (the default, AAC, is fine).
+3. A partial output stays behind if deleting it fails.
+4. Switching the root folder while a job is being created, or two scans at once, can leave a stuck job or hide files from the library.
+5. A file whose duration ffprobe cannot read is listed as 0 seconds long.
+6. Reviewing the same video in two tabs leaves one tab's review stale.
+7. A double-click on a review button sends two requests (the server refuses the second).
