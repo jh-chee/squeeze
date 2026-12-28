@@ -255,7 +255,7 @@ func (m *jobManager) create(_ context.Context, request JobRequest) (Job, error) 
 		}
 		outputs[strings.ToLower(outputClean)] = clean
 		if _, statErr := os.Stat(outputAbs); statErr == nil {
-			return Job{}, fmt.Errorf("output already exists: %s", outputClean)
+			return Job{}, fmt.Errorf("%s already exists. Review or remove it first.", outputClean)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return Job{}, fmt.Errorf("inspect output %s: %w", outputClean, statErr)
 		}

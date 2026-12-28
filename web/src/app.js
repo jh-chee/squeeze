@@ -291,6 +291,28 @@ function pendingReviewTasks() {
   );
 }
 
+// Library rows show where a file is in the queue; files with a status are
+// skipped when a new encode starts, because their output is taken.
+function jobStatusByPath() {
+  const status = new Map();
+  for (const job of state.jobs) {
+    for (const task of job.tasks) {
+      if (task.state === "queued" && job.status !== "cancelled") status.set(task.inputPath, "Queued");
+      else if (task.state === "running") status.set(task.inputPath, "Compressing");
+      else if (task.state === "completed" && !task.reviewDecision) {
+        status.set(task.inputPath, "In review");
+        status.set(task.outputPath, "Compressed copy");
+      }
+    }
+  }
+  return status;
+}
+
+function encodableVideos() {
+  const status = jobStatusByPath();
+  return selectedVideos().filter((video) => !status.has(video.path));
+}
+
 function reviewHistoryTasks() {
   return state.jobs
     .flatMap((job) =>
@@ -965,7 +987,7 @@ function libraryTable(videos, total) {
           </tr>
         </thead>
         <tbody data-library-items data-rendered-count="${videos.length}">
-          ${videos.map(videoRow).join("")}
+          ${videoRows(videos)}
         </tbody>
       </table>
       ${libraryLoadMore(videos.length, total)}
@@ -992,18 +1014,27 @@ function afterCell(video, result) {
   return `<span class="after"><b>~${formatBytes(result.estimate)}</b> · −${Math.round(result.saving * 100)}%</span>`;
 }
 
-function videoRow(video) {
+function videoRows(videos) {
+  const status = jobStatusByPath();
+  return videos.map((video) => videoRow(video, status)).join("");
+}
+
+function videoRow(video, status) {
   const checked = state.selected.has(video.path);
   const result = analysis(video);
   const verdict = VERDICTS[result.verdict];
   const path = escapeHTML(video.path);
+  const jobStatus = status.get(video.path) || "";
+  const chip = jobStatus
+    ? `<span class="jobstate ${jobStatus === "Queued" || jobStatus === "Compressing" ? "active" : ""}">${jobStatus}</span>`
+    : "";
   return `
-    <tr class="vrow ${checked ? "selected" : ""} ${video.path === state.focusPath ? "focus" : ""}" data-action="focus-video" data-path="${path}">
+    <tr class="vrow ${checked ? "selected" : ""} ${video.path === state.focusPath ? "focus" : ""}" data-action="focus-video" data-path="${path}" data-job-status="${jobStatus}">
       <td class="col-check"><input type="checkbox" class="cb" data-action="select-video" data-path="${path}" ${checked ? "checked" : ""} aria-label="Select ${escapeHTML(video.name)}" /></td>
       <td>
         <div class="namecell">
           <img class="thumb" src="${thumbnailURL(video.path)}" alt="" loading="lazy" />
-          <div><strong title="${escapeHTML(video.name)}">${escapeHTML(video.name)}</strong><small>${escapeHTML(folderLabel(video.directory))} · ${formatDuration(video.duration)}</small></div>
+          <div><strong title="${escapeHTML(video.name)}">${escapeHTML(video.name)}</strong><small>${chip}${escapeHTML(folderLabel(video.directory))} · ${formatDuration(video.duration)}</small></div>
         </div>
       </td>
       <td class="num">${formatBytes(video.size)}</td>
@@ -1014,6 +1045,15 @@ function videoRow(video) {
       <td class="num">${afterCell(video, result)}</td>
     </tr>
   `;
+}
+
+function patchLibraryStatus() {
+  const status = jobStatusByPath();
+  for (const row of document.querySelectorAll("tr.vrow[data-path]")) {
+    if (row.dataset.jobStatus === (status.get(row.dataset.path) || "")) continue;
+    const video = state.videos.find((item) => item.path === row.dataset.path);
+    if (video) row.outerHTML = videoRow(video, status);
+  }
 }
 
 function focusedVideo() {
@@ -1170,7 +1210,7 @@ function loadMoreLibraryVideos() {
   }
 
   const end = Math.min(start + LIBRARY_PAGE_SIZE, videos.length);
-  container.insertAdjacentHTML("beforeend", videos.slice(start, end).map(videoRow).join(""));
+  container.insertAdjacentHTML("beforeend", videoRows(videos.slice(start, end)));
   container.dataset.renderedCount = String(end);
   state.libraryVisibleCount = end;
 
@@ -1315,8 +1355,9 @@ function rootPathDialog() {
 }
 
 function encodeSheet() {
-  const videos = selectedVideos().sort((a, b) => b.size - a.size);
+  const videos = encodableVideos().sort((a, b) => b.size - a.size);
   const count = videos.length;
+  const skipped = state.selected.size - count;
   const total = videos.reduce((sum, video) => sum + video.size, 0);
   const after = videos.reduce((sum, video) => sum + (analysis(video).estimate ?? video.size), 0);
   const encoder = selectedEncoder();
@@ -1326,7 +1367,7 @@ function encodeSheet() {
     <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="encode-title">
       <header>
         <h2 id="encode-title">Encode ${count.toLocaleString()} video${count === 1 ? "" : "s"}</h2>
-        <span class="faint">${formatBytes(total)}</span>
+        <span class="faint">${formatBytes(total)}${skipped ? ` · ${skipped.toLocaleString()} skipped: already queued or in review` : ""}</span>
         <button class="icon-btn" data-action="close-encode" aria-label="Close">×</button>
       </header>
       <div class="sheet-body">
@@ -2344,18 +2385,26 @@ async function estimateSelectedVideo() {
 
 async function startJob() {
   if (startingJob) return;
-  startingJob = true;
   readSettings();
+  const status = jobStatusByPath();
+  const paths = [...state.selected].filter((path) => !status.has(path));
+  const skipped = state.selected.size - paths.length;
+  const skippedNote = skipped ? `${skipped.toLocaleString()} skipped: already queued or in review` : "";
+  if (!paths.length) {
+    toast(skippedNote || "Select at least one video", "bad");
+    return;
+  }
+  startingJob = true;
   try {
     const job = await api("/api/jobs", {
       method: "POST",
-      body: JSON.stringify({ paths: [...state.selected], settings: state.settings }),
+      body: JSON.stringify({ paths, settings: state.settings }),
     });
     state.jobs.unshift(job);
     state.selected.clear();
     state.encodeOpen = false;
     state.view = "queue";
-    toast("Compression job started");
+    toast(skippedNote ? `Compression job started · ${skippedNote}` : "Compression job started");
     render();
     pollJobs();
   } catch (error) {
@@ -2505,6 +2554,7 @@ async function pollJobs() {
       if (jobsLayoutKey() !== renderedJobsKey) render();
       else if (state.view === "queue") patchJobProgress();
     }
+    if (state.view === "library") patchLibraryStatus();
     patchSidebar();
   }
   // A call made while this one waited set its own timer; keep a single loop.

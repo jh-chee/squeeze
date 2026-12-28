@@ -334,3 +334,44 @@ func TestCreateRejectsDuplicateOutputs(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A finished output waiting for review used to be reported as a bare
+// "output already exists"; the message now says what to do about it.
+func TestCreateRejectsExistingOutput(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	root := t.TempDir()
+	for _, name := range []string{"clip.mp4", "clip_squeezed.mp4"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := openLibraryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	fs, err := newSandbox(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byID, err := discoverEncoders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newJobManager(fs, byID, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.shutdown()
+
+	_, err = manager.create(t.Context(), JobRequest{Paths: []string{"clip.mp4"}, Settings: CompressionSettings{
+		CRF: 30, VideoEncoder: "libx264", Preset: "veryfast",
+		Audio: "none", Container: "mp4", Postfix: "_squeezed",
+		Mode: "sequential", Parallelism: 1,
+	}})
+	if want := "clip_squeezed.mp4 already exists. Review or remove it first."; err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
