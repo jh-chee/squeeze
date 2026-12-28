@@ -60,6 +60,8 @@ const state = {
   folderDialog: false,
   recentFolders: [],
   scanStats: null,
+  scanProblems: [],
+  problemsDialog: false,
   jobs: [],
   settings: {
     crf: 23,
@@ -263,12 +265,22 @@ async function api(path, options = {}) {
   return data;
 }
 
-function toast(message, tone = "good") {
+function toast(message, tone = "good", action) {
   const item = document.createElement("div");
   item.className = `toast ${tone}`;
   item.innerHTML = `<span>${tone === "good" ? icons.check : "!"}</span>${escapeHTML(message)}`;
+  if (action) {
+    const button = document.createElement("button");
+    button.className = "toast-action";
+    button.textContent = action.label;
+    button.addEventListener("click", () => {
+      item.remove();
+      action.run();
+    });
+    item.append(button);
+  }
   document.querySelector("#toast-region").append(item);
-  setTimeout(() => item.remove(), 4500);
+  setTimeout(() => item.remove(), action ? 10000 : 4500);
 }
 
 function selectedBytes() {
@@ -526,6 +538,7 @@ function shell(content) {
       ${library && state.encodeOpen ? encodeSheet() : ""}
       ${state.folderDialog ? folderDialog() : ""}
       ${state.rootDialog ? rootPathDialog() : ""}
+      ${state.problemsDialog ? problemsDialog() : ""}
       ${state.compare?.id === "preview" ? previewDialog(state.compare) : ""}
     </div>
   `;
@@ -834,7 +847,11 @@ function filterBar() {
 }
 
 function librarySummary(videos) {
-  if (!videos.length) return "";
+  const count = state.scanProblems.length;
+  const problems = count
+    ? `<button class="chip bad" data-action="open-problems" title="Files this scan could not read">${count.toLocaleString()} unreadable</button>`
+    : "";
+  if (!videos.length) return problems ? `<div class="summary">${problems}</div>` : "";
   const total = videos.reduce((sum, video) => sum + video.size, 0);
   const groups = { worth: 0, modest: 0, low: 0, modern: 0 };
   let freeable = 0;
@@ -860,6 +877,7 @@ function librarySummary(videos) {
       <span>About <b class="accent">${formatBytes(freeable)}</b> to free in <b>${freeableCount.toLocaleString()}</b> file${freeableCount === 1 ? "" : "s"}</span>
       <span class="stack">${legend.map(([key, tone]) => `<i class="${tone}" style="flex:${groups[key]}"></i>`).join("")}</span>
       <span class="legend">${legend.map(([, tone, label]) => `<span><i class="dot ${tone}"></i>${label}</span>`).join("")}</span>
+      ${problems}
     </div>
   `;
 }
@@ -1316,6 +1334,34 @@ function folderDialog() {
         <footer>
           <button class="btn ghost" data-action="close-folder">Cancel</button>
           <button class="btn primary" data-action="choose-current">Scan this folder</button>
+        </footer>
+      </section>
+    </div>
+  `;
+}
+
+function problemsDialog() {
+  const problems = state.scanProblems;
+  return `
+    <div class="modal-backdrop" data-action="close-problems">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="problems-title">
+        <header>
+          <h2 id="problems-title">${problems.length.toLocaleString()} file${problems.length === 1 ? "" : "s"} could not be read</h2>
+          <button class="icon-btn" data-action="close-problems" aria-label="Close">×</button>
+        </header>
+        <p class="muted">Squeeze leaves these files out of the library and tries them again on the next scan.</p>
+        <div class="root-list problem-list">
+          ${problems
+            .map(
+              (problem) => `
+              <div class="root-row">
+                <span><strong>${escapeHTML(problem.path)}</strong><small class="faint">${escapeHTML(problem.reason)}</small></span>
+              </div>`,
+            )
+            .join("")}
+        </div>
+        <footer>
+          <button class="btn ghost" data-action="close-problems">Close</button>
         </footer>
       </section>
     </div>
@@ -1821,9 +1867,9 @@ function mediaSummary(info) {
   const video = info.streams.find((stream) => stream.type === "video");
   const audio = info.streams.find((stream) => stream.type === "audio");
   return {
-    Video: video ? [codecLabel(video.codec), video.profile, formatBitrate(video.bitrate || info.bitrate)].filter(Boolean).join(" · ") : "none",
+    Video: video ? [codecLabel(video.codec), video.profile, video.bitrate ? formatBitrate(video.bitrate) : info.bitrate ? `${formatBitrate(info.bitrate)} overall` : "—"].filter(Boolean).join(" · ") : "none",
     Format: video ? [`${video.width}×${video.height}`, video.fps && `${Number(video.fps.toFixed(2))} fps`, video.bitDepth && `${video.bitDepth}-bit`].filter(Boolean).join(" · ") : "",
-    Audio: audio ? [codecLabel(audio.codec), audio.channels && `${audio.channels} ch`, formatBitrate(audio.bitrate)].filter(Boolean).join(" · ") : "none",
+    Audio: audio ? [codecLabel(audio.codec), audio.channels && `${audio.channels} ch`, formatBitrate(audio.bitrate) || "—"].filter(Boolean).join(" · ") : "none",
   };
 }
 
@@ -2108,6 +2154,11 @@ function mediaInfoHTML(info) {
   `;
 }
 
+function openProblemsDialog() {
+  state.problemsDialog = true;
+  render();
+}
+
 async function openFolderDialog(path = state.chosenFolder) {
   if (!state.health?.rootSelected) {
     await pickRoot();
@@ -2335,9 +2386,11 @@ async function scan() {
     });
     state.videos = result.videos;
     state.scanStats = { probed: result.probed || 0, reused: result.reused || 0 };
+    state.scanProblems = result.problems || [];
     saveLibraryCache();
     await loadRecentFolders();
-    if (result.warnings?.length) toast(`${result.warnings.length} file(s) could not be read`, "bad");
+    const problems = state.scanProblems.length;
+    if (problems) toast(`${problems} file${problems === 1 ? "" : "s"} could not be read`, "bad", { label: "Details", run: openProblemsDialog });
   } catch (error) {
     toast(error.message, "bad");
   } finally {
@@ -2778,6 +2831,11 @@ app.addEventListener("click", async (event) => {
   }
   if (action === "pick-root") await pickRoot(actionButton.dataset.add === "1");
   if (action === "open-folder") await openFolderDialog();
+  if (action === "open-problems") openProblemsDialog();
+  if (action === "close-problems" && event.target === actionButton) {
+    state.problemsDialog = false;
+    render();
+  }
   if (action === "close-folder" && event.target === actionButton) {
     state.folderDialog = false;
     render();
@@ -3200,9 +3258,10 @@ const REVIEW_KEYS = { a: "delete-original", b: "keep-both", r: "reject-compresse
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (state.compare?.id === "preview") closeComparison();
-    else if (state.folderDialog || state.rootDialog) {
+    else if (state.folderDialog || state.rootDialog || state.problemsDialog) {
       state.folderDialog = false;
       state.rootDialog = false;
+      state.problemsDialog = false;
       render();
     } else if (state.encodeOpen) {
       readSettings();

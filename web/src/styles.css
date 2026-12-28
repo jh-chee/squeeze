@@ -122,6 +122,7 @@ input[type="range"] { accent-color: var(--accent); }
 .chip:hover { color: var(--text); }
 .chip.on { border-color: rgb(212 245 106 / 35%); background: rgb(212 245 106 / 9%); color: var(--text); }
 .chip span { color: var(--faint); }
+.chip.bad { border-color: rgb(255 140 122 / 35%); color: var(--bad); }
 .dot { display: inline-block; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--off); }
 .dot.good { background: var(--good); } .dot.mid { background: var(--mid); } .dot.warn { background: var(--warn); } .dot.off { background: var(--off); }
 
@@ -244,6 +245,8 @@ input[type="range"] { accent-color: var(--accent); }
 .root-row > svg { flex: none; color: var(--faint); }
 .root-row span { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .root-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.problem-list { flex: none; max-height: 360px; overflow-y: auto; }
+.problem-list strong, .problem-list small { overflow-wrap: anywhere; white-space: normal; }
 .root-foot span.ltr { direction: ltr; }
 .divider { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 12px; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
@@ -449,6 +452,8 @@ input[type="range"] { accent-color: var(--accent); }
 .toast span { display: grid; place-items: center; width: 18px; height: 18px; flex: none; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-weight: 700; }
 .toast span svg { width: 12px; height: 12px; stroke-width: 3; }
 .toast.bad span { background: var(--bad); color: #2a0d08; }
+.toast .toast-action { margin-left: auto; padding: 3px 9px; border: 1px solid var(--line2); border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.toast .toast-action:hover { background: var(--hover); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
 
 @media (max-width: 1180px) {

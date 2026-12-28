@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,12 +42,44 @@ type Video struct {
 }
 
 type ScanResult struct {
-	Path       string   `json:"path"`
-	Videos     []Video  `json:"videos"`
-	Warnings   []string `json:"warnings,omitempty"`
-	Discovered int      `json:"discovered"`
-	Probed     int      `json:"probed"`
-	Reused     int      `json:"reused"`
+	Path       string        `json:"path"`
+	Videos     []Video       `json:"videos"`
+	Warnings   []string      `json:"warnings,omitempty"`
+	Problems   []ScanProblem `json:"problems,omitempty"`
+	Discovered int           `json:"discovered"`
+	Probed     int           `json:"probed"`
+	Reused     int           `json:"reused"`
+}
+
+// ScanProblem is a file the scan found but ffprobe could not read.
+type ScanProblem struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+var ffmpegLogPrefix = regexp.MustCompile(`^\[[^\]]+ @ 0x[0-9a-fA-F]+\]\s*`)
+
+// probeReason turns ffprobe's stderr into a short reason without FFmpeg's
+// "[demuxer @ 0x...]" prefixes or the file's absolute path.
+func probeReason(err error, abs string) string {
+	seen := make(map[string]bool)
+	lines := make([]string, 0, 3)
+	for _, line := range strings.Split(strings.TrimPrefix(err.Error(), "ffprobe: "), "\n") {
+		line = ffmpegLogPrefix.ReplaceAllString(strings.TrimSpace(line), "")
+		line = strings.TrimPrefix(line, abs+": ")
+		line = strings.TrimSpace(strings.ReplaceAll(line, abs, filepath.Base(abs)))
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		if lines = append(lines, line); len(lines) == 3 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return "ffprobe could not read the file"
+	}
+	return strings.Join(lines, "; ")
 }
 
 var videoExtensions = map[string]struct{}{
@@ -235,6 +268,9 @@ func probeMediaInfo(ctx context.Context, abs string) (MediaInfo, error) {
 			stream.Bitrate, _ = strconv.ParseInt(raw.Tags["BPS"], 10, 64)
 		}
 		stream.BitDepth, _ = strconv.Atoi(raw.BitsPerRawSample)
+		if stream.BitDepth == 0 && raw.CodecType == "video" {
+			stream.BitDepth = pixelFormatBitDepth(raw.PixFmt)
+		}
 		stream.SampleRate, _ = strconv.Atoi(raw.SampleRate)
 		if raw.CodecType == "video" {
 			stream.FPS = parseRatio(raw.AvgFrameRate)
@@ -242,6 +278,24 @@ func probeMediaInfo(ctx context.Context, abs string) (MediaInfo, error) {
 		info.Streams = append(info.Streams, stream)
 	}
 	return info, nil
+}
+
+var (
+	highBitPixelFormat  = regexp.MustCompile(`^(?:yuva?\d{3}p|gbra?p|gray|p[024])(9|10|12|14|16)(?:le|be)$`)
+	eightBitPixelFormat = regexp.MustCompile(`^(?:yuva?j?\d{3}p|nv(?:12|16|21|24|42)|gbra?p|gray|yuyv422|uyvy422|rgb24|bgr24)$`)
+)
+
+// pixelFormatBitDepth derives the bit depth from the pixel format, because
+// ffprobe reports no bits_per_raw_sample for some codecs such as HEVC.
+func pixelFormatBitDepth(format string) int {
+	if match := highBitPixelFormat.FindStringSubmatch(format); match != nil {
+		depth, _ := strconv.Atoi(match[1])
+		return depth
+	}
+	if eightBitPixelFormat.MatchString(format) {
+		return 8
+	}
+	return 0
 }
 
 func parseRatio(raw string) float64 {
@@ -424,6 +478,7 @@ func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recurs
 		work        = make(chan candidate)
 		workers     = 4
 		warnings    []string
+		problems    []ScanProblem
 		probeErrors = make(map[string]string)
 	)
 	if len(toProbe) < workers {
@@ -436,10 +491,15 @@ func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recurs
 			for item := range work {
 				probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				video, probeErr := probeVideo(probeCtx, item.abs, item.relative, item.info)
+				if probeErr != nil && errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+					probeErr = errors.New("ffprobe timed out after 30s")
+				}
 				cancel()
 				mu.Lock()
 				if probeErr != nil {
-					warnings = append(warnings, fmt.Sprintf("%s: %v", filepath.ToSlash(item.relative), probeErr))
+					problem := ScanProblem{Path: filepath.ToSlash(item.relative), Reason: probeReason(probeErr, item.abs)}
+					problems = append(problems, problem)
+					warnings = append(warnings, problem.Path+": "+problem.Reason)
 					probeErrors[item.relative] = probeErr.Error()
 				} else {
 					video.IndexStatus = probeStatus[item.relative]
@@ -464,7 +524,9 @@ func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recurs
 		return strings.ToLower(result.Videos[i].Path) < strings.ToLower(result.Videos[j].Path)
 	})
 	sort.Strings(warnings)
+	sort.Slice(problems, func(i, j int) bool { return problems[i].Path < problems[j].Path })
 	result.Warnings = warnings
+	result.Problems = problems
 	grown, err := s.grownElsewhere(ctx, box)
 	if err != nil {
 		return ScanResult{}, err
