@@ -65,6 +65,7 @@ func NewWithOptions(root string, options Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	fpsModeFlag()
 	thumbDir := filepath.Join(os.TempDir(), "squeeze-thumbnails")
 	if err := os.MkdirAll(thumbDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create thumbnail cache: %w", err)

@@ -507,6 +507,7 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	video, err := probeVideo(probeCtx, inputAbs, inputPath, inputInfo)
+	media, _ := probeMediaInfo(probeCtx, inputAbs)
 	cancel()
 	if err != nil {
 		m.failTask(jobID, index, taskID, err)
@@ -534,7 +535,14 @@ func (m *jobManager) runTask(ctx context.Context, jobID string, index int) {
 	}
 
 	args := []string{"-hide_banner", "-nostdin", "-n", "-i", inputAbs, "-map", "0:v:0", "-map", "0:a?"}
-	args = appendTranscodeSettings(args, settings, m.encoders[settings.VideoEncoder], video.Height)
+	args = appendTranscodeSettings(
+		args,
+		settings,
+		m.encoders[settings.VideoEncoder],
+		video.Height,
+		fpsModeFlag(),
+		keepSourceAudio(media, settings),
+	)
 	args = append(args, "-progress", "pipe:1", "-nostats", outputAbs)
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
@@ -651,15 +659,18 @@ func appendTranscodeSettings(
 	settings CompressionSettings,
 	capability EncoderCapability,
 	sourceHeight int,
+	fpsFlag string,
+	copyAudio bool,
 ) []string {
 	args = append(args, videoEncoderArgs(settings, capability)...)
+	args = append(args, fpsFlag, "vfr")
 	if settings.MaxHeight > 0 && sourceHeight > settings.MaxHeight {
 		args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", settings.MaxHeight))
 	}
-	switch settings.Audio {
-	case "none":
+	switch {
+	case settings.Audio == "none":
 		args = append(args, "-an")
-	case "copy":
+	case settings.Audio == "copy" || copyAudio:
 		args = append(args, "-c:a", "copy")
 	default:
 		args = append(args, "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", settings.AudioBitrate))
@@ -668,6 +679,25 @@ func appendTranscodeSettings(
 		args = append(args, "-movflags", "+faststart")
 	}
 	return args
+}
+
+// keepSourceAudio reports whether every source audio stream is already AAC at
+// or below the target bitrate, so a re-encode would only raise its size.
+func keepSourceAudio(media MediaInfo, settings CompressionSettings) bool {
+	if settings.Audio != "aac" {
+		return false
+	}
+	found := false
+	for _, stream := range media.Streams {
+		if stream.Type != "audio" {
+			continue
+		}
+		if stream.Codec != "aac" || stream.Bitrate <= 0 || stream.Bitrate > int64(settings.AudioBitrate)*1000 {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (m *jobManager) failTask(jobID string, index int, taskID string, err error) {

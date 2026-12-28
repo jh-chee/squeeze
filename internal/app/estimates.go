@@ -65,6 +65,7 @@ func (s *Server) estimateCompression(ctx context.Context, request EstimateReques
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	video, err := probeVideo(probeCtx, inputAbs, clean, info)
+	media, _ := probeMediaInfo(probeCtx, inputAbs)
 	cancel()
 	if err != nil {
 		return CompressionEstimate{}, err
@@ -98,6 +99,7 @@ func (s *Server) estimateCompression(ctx context.Context, request EstimateReques
 		return cached, nil
 	}
 
+	copyAudio := keepSourceAudio(media, request.Settings)
 	starts, sampleSeconds := estimateSamplePlan(video.Duration)
 	tempDir, err := os.MkdirTemp("", "squeeze-estimate-*")
 	if err != nil {
@@ -127,6 +129,8 @@ func (s *Server) estimateCompression(ctx context.Context, request EstimateReques
 			request.Settings,
 			capabilities[request.Settings.VideoEncoder],
 			video.Height,
+			fpsModeFlag(),
+			copyAudio,
 		)
 		args = append(args, "-avoid_negative_ts", "make_zero", output)
 		command := exec.CommandContext(ctx, "ffmpeg", args...)

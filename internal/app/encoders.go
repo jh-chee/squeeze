@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type EncoderCapability struct {
@@ -84,6 +85,16 @@ func discoverEncoders() ([]EncoderCapability, map[string]EncoderCapability, erro
 	})
 	return available, byID, nil
 }
+
+// fpsModeFlag picks the option that keeps source frame timing: FFmpeg 9.0
+// removed -vsync, and FFmpeg before 5.1 has no -fps_mode.
+var fpsModeFlag = sync.OnceValue(func() string {
+	output, _ := exec.Command("ffmpeg", "-hide_banner", "-h", "long").CombinedOutput()
+	if strings.Contains(string(output), "-fps_mode") {
+		return "-fps_mode"
+	}
+	return "-vsync"
+})
 
 func videoEncoderArgs(settings CompressionSettings, capability EncoderCapability) []string {
 	quality := strconv.Itoa(settings.CRF)
