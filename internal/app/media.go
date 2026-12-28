@@ -258,6 +258,29 @@ func parseRatio(raw string) float64 {
 	return math.Round((numerator/denominator)*100) / 100
 }
 
+// grownElsewhere returns the "got bigger" marks recorded under other
+// libraries, keyed by the path of the same file in box.
+func (s *Server) grownElsewhere(ctx context.Context, box *sandbox) (map[string]grownMark, error) {
+	marks, err := s.store.grownMarks(ctx, box.root)
+	if err != nil {
+		return nil, err
+	}
+	library := savedLibraries(box)
+	grown := make(map[string]grownMark, len(marks))
+	for _, mark := range marks {
+		from := library(mark.Root)
+		if from == nil {
+			continue
+		}
+		if path, ok := box.convertLibraryPath(from, mark.Path); ok {
+			if _, newer := grown[path]; !newer {
+				grown[path] = mark
+			}
+		}
+	}
+	return grown, nil
+}
+
 func listFolders(box *sandbox, relative string) ([]Folder, string, error) {
 	if box.isLibraryRoot(relative) {
 		folders := make([]Folder, len(box.folders))
@@ -442,6 +465,22 @@ func (s *Server) scan(ctx context.Context, box *sandbox, relative string, recurs
 	})
 	sort.Strings(warnings)
 	result.Warnings = warnings
+	grown, err := s.grownElsewhere(ctx, box)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	for _, item := range candidates {
+		if mark, ok := grown[item.relative]; ok && (mark.Size != item.info.Size() || mark.ModifiedAt != item.info.ModTime().UnixNano()) {
+			delete(grown, item.relative)
+		}
+	}
+	for index := range result.Videos {
+		video := &result.Videos[index]
+		if mark, ok := grown[video.Path]; ok && video.OutputGrewAt == nil {
+			video.OutputGrewAt = &mark.GrewAt
+			video.OutputGrewNote = mark.Note
+		}
+	}
 	videoByPath := make(map[string]Video, len(result.Videos))
 	for _, video := range result.Videos {
 		videoByPath[video.Path] = video

@@ -178,9 +178,21 @@ func (m *jobManager) moveToTrash(
 func (m *jobManager) restoreFromTrash(recordID int64) (TrashRecord, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	record, err := m.store.trashRecord(ctx, m.root, recordID)
+	record, err := m.store.trashRecord(ctx, recordID)
 	if err != nil {
 		return TrashRecord{}, err
+	}
+	if record.Root != m.root {
+		from, err := newSandbox(record.Root)
+		if err != nil {
+			return TrashRecord{}, fmt.Errorf("open the library of the recovery item: %w", err)
+		}
+		original, originalOK := m.fs.convertLibraryPath(from, record.OriginalPath)
+		trashed, trashedOK := m.fs.convertLibraryPath(from, record.TrashedPath)
+		if !originalOK || !trashedOK {
+			return TrashRecord{}, errors.New("recovery record not found")
+		}
+		record.OriginalPath, record.TrashedPath = original, trashed
 	}
 	if record.Status != "trashed" {
 		return TrashRecord{}, errors.New("this recovery item was already restored")

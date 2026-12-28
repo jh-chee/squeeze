@@ -233,6 +233,54 @@ func (s *sandbox) outputPath(relative string) (string, string, error) {
 	return candidate, folder.relative(filepath.ToSlash(inside)), nil
 }
 
+// absolute returns the real file system path of a file in this library,
+// without requiring the file to exist.
+func (s *sandbox) absolute(relative string) (string, bool) {
+	folder, inside, err := s.split(relative)
+	if err != nil || inside == "." {
+		return "", false
+	}
+	return filepath.Join(folder.realRoot, inside), true
+}
+
+// libraryPath returns the path in this library of a real file system path,
+// or false when the path is outside every folder of the library.
+func (s *sandbox) libraryPath(absolute string) (string, bool) {
+	for index := range s.folders {
+		folder := &s.folders[index]
+		rel, err := filepath.Rel(folder.realRoot, absolute)
+		if err == nil && rel != "." && pathWithin(folder.realRoot, absolute) {
+			return folder.relative(filepath.ToSlash(rel)), true
+		}
+	}
+	return "", false
+}
+
+// convertLibraryPath turns a path saved under another library into the path
+// of the same file in this library.
+func (s *sandbox) convertLibraryPath(from *sandbox, relative string) (string, bool) {
+	absolute, ok := from.absolute(relative)
+	if !ok {
+		return "", false
+	}
+	return s.libraryPath(absolute)
+}
+
+// savedLibraries opens the libraries that records were saved under, once per
+// key, starting from the current one. It returns nil for a key whose folders
+// no longer open.
+func savedLibraries(current *sandbox) func(key string) *sandbox {
+	opened := map[string]*sandbox{current.root: current}
+	return func(key string) *sandbox {
+		library, ok := opened[key]
+		if !ok {
+			library, _ = newSandbox(key)
+			opened[key] = library
+		}
+		return library
+	}
+}
+
 func pathWithin(root, target string) bool {
 	rel, err := filepath.Rel(root, target)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))

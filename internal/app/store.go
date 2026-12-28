@@ -765,6 +765,46 @@ func (s *libraryStore) markOutputGrew(ctx context.Context, root, relativePath, n
 	return nil
 }
 
+type grownMark struct {
+	Root       string
+	Path       string
+	Size       int64
+	ModifiedAt int64
+	GrewAt     time.Time
+	Note       string
+}
+
+// grownMarks lists the "got bigger" marks recorded under every library other
+// than root, newest first.
+func (s *libraryStore) grownMarks(ctx context.Context, root string) ([]grownMark, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT f.canonical_path, m.relative_path, m.size, m.modified_at,
+		       m.output_grew_at, m.output_grew_note
+		FROM media_files m
+		JOIN folders f ON f.id = m.folder_id
+		WHERE f.canonical_path <> ? AND m.output_grew_at IS NOT NULL
+		ORDER BY m.output_grew_at DESC
+	`, root)
+	if err != nil {
+		return nil, fmt.Errorf("load grown marks: %w", err)
+	}
+	defer rows.Close()
+	marks := make([]grownMark, 0)
+	for rows.Next() {
+		var mark grownMark
+		var grewMillis int64
+		if err := rows.Scan(&mark.Root, &mark.Path, &mark.Size, &mark.ModifiedAt, &grewMillis, &mark.Note); err != nil {
+			return nil, fmt.Errorf("read grown mark: %w", err)
+		}
+		mark.GrewAt = time.UnixMilli(grewMillis)
+		marks = append(marks, mark)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load grown marks: %w", err)
+	}
+	return marks, nil
+}
+
 func escapeLike(value string) string {
 	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return replacer.Replace(value)
@@ -936,6 +976,7 @@ func (s *libraryStore) saveJob(ctx context.Context, root string, job Job) error 
 		INSERT INTO jobs(id, folder_id, status, snapshot_json, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			folder_id = excluded.folder_id,
 			status = excluded.status,
 			snapshot_json = excluded.snapshot_json,
 			updated_at = excluded.updated_at
@@ -945,29 +986,34 @@ func (s *libraryStore) saveJob(ctx context.Context, root string, job Job) error 
 	return nil
 }
 
-func (s *libraryStore) loadJobs(ctx context.Context, root string) ([]Job, error) {
+// savedJob is a persisted job with the key of the library its paths belong to.
+type savedJob struct {
+	Root string
+	Job
+}
+
+func (s *libraryStore) loadJobs(ctx context.Context) ([]savedJob, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT j.snapshot_json
+		SELECT f.canonical_path, j.snapshot_json
 		FROM jobs j
 		JOIN folders f ON f.id = j.folder_id
-		WHERE f.canonical_path = ?
 		ORDER BY j.created_at DESC
-	`, root)
+	`)
 	if err != nil {
 		return nil, fmt.Errorf("load jobs: %w", err)
 	}
 	defer rows.Close()
-	jobs := make([]Job, 0)
+	jobs := make([]savedJob, 0)
 	for rows.Next() {
+		var saved savedJob
 		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&saved.Root, &raw); err != nil {
 			return nil, fmt.Errorf("read persisted job: %w", err)
 		}
-		var job Job
-		if err := json.Unmarshal([]byte(raw), &job); err != nil {
+		if err := json.Unmarshal([]byte(raw), &saved.Job); err != nil {
 			return nil, fmt.Errorf("decode persisted job: %w", err)
 		}
-		jobs = append(jobs, job)
+		jobs = append(jobs, saved)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("load jobs: %w", err)
@@ -975,13 +1021,8 @@ func (s *libraryStore) loadJobs(ctx context.Context, root string) ([]Job, error)
 	return jobs, nil
 }
 
-func (s *libraryStore) deleteJob(ctx context.Context, root, jobID string) error {
-	result, err := s.db.ExecContext(ctx, `
-		DELETE FROM jobs
-		WHERE id = ? AND folder_id = (
-			SELECT id FROM folders WHERE canonical_path = ?
-		)
-	`, jobID, root)
+func (s *libraryStore) deleteJob(ctx context.Context, jobID string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, jobID)
 	if err != nil {
 		return fmt.Errorf("clear job: %w", err)
 	}
@@ -1025,7 +1066,9 @@ func (s *libraryStore) recordTrash(
 	}, nil
 }
 
-func (s *libraryStore) trashRecord(ctx context.Context, root string, id int64) (TrashRecord, error) {
+// trashRecord loads a recovery record by ID. Its paths belong to the library
+// in record.Root, which can differ from the current one.
+func (s *libraryStore) trashRecord(ctx context.Context, id int64) (TrashRecord, error) {
 	var record TrashRecord
 	var movedMillis int64
 	var restored sql.NullInt64
@@ -1034,8 +1077,8 @@ func (s *libraryStore) trashRecord(ctx context.Context, root string, id int64) (
 		       r.original_path, r.trashed_path, r.status, r.moved_at, r.restored_at
 		FROM trash_records r
 		JOIN folders f ON f.id = r.folder_id
-		WHERE r.id = ? AND f.canonical_path = ?
-	`, id, root).Scan(
+		WHERE r.id = ?
+	`, id).Scan(
 		&record.ID,
 		&record.Root,
 		&record.JobID,

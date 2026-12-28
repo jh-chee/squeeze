@@ -106,12 +106,16 @@ func newJobManager(fs *sandbox, encoders map[string]EncoderCapability, store *li
 	manager.cond = sync.NewCond(&manager.mu)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	jobs, err := store.loadJobs(ctx, fs.root)
+	saved, err := store.loadJobs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for index := range jobs {
-		job := jobs[index]
+	library := savedLibraries(fs)
+	for _, item := range saved {
+		job := item.Job
+		if from := library(item.Root); from == nil || from != fs && !convertJobPaths(&job, from, fs) {
+			continue
+		}
 		recovered := false
 		if job.Status == "queued" || job.Status == "running" || job.Status == "paused" {
 			job.Status = "interrupted"
@@ -137,6 +141,25 @@ func newJobManager(fs *sandbox, encoders map[string]EncoderCapability, store *li
 		}
 	}
 	return manager, nil
+}
+
+// convertJobPaths rewrites the file paths of a job saved under another library
+// into paths of the library to. It reports false when a path is outside to.
+func convertJobPaths(job *Job, from, to *sandbox) bool {
+	for index := range job.Tasks {
+		task := &job.Tasks[index]
+		for _, path := range []*string{&task.InputPath, &task.OutputPath, &task.RecycledPath} {
+			if *path == "" {
+				continue
+			}
+			converted, ok := to.convertLibraryPath(from, *path)
+			if !ok {
+				return false
+			}
+			*path = converted
+		}
+	}
+	return true
 }
 
 func (m *jobManager) validateSettings(settings *CompressionSettings) error {
@@ -1248,7 +1271,7 @@ func (m *jobManager) clear(jobID string) error {
 	// (holding RLock in persistTracked) cannot race us and re-insert it.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := m.store.deleteJob(ctx, m.root, jobID)
+	err := m.store.deleteJob(ctx, jobID)
 	m.mu.Unlock()
 	return err
 }

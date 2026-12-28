@@ -129,7 +129,7 @@ func TestClearIsRefusedWhileAnEncodeIsStopping(t *testing.T) {
 	if _, ok := manager.get(job.ID); ok {
 		t.Fatal("cleared job reappeared")
 	}
-	persisted, err := store.loadJobs(t.Context(), root)
+	persisted, err := store.loadJobs(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
